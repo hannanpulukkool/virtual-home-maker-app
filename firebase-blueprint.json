@@ -1,0 +1,107 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private player account profile, progression, active house pointer, and game settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "displayName": { "type": "string", "description": "Player display name." },
+        "email": { "type": "string", "description": "Private account email address (owner-only)." },
+        "photoURL": { "type": "string", "description": "Optional profile avatar URL." },
+        "coins": { "type": "number", "description": "Player coin balance." },
+        "xp": { "type": "number", "description": "Accumulated experience points." },
+        "level": { "type": "number", "description": "Current player architect level." },
+        "mode": { "type": "string", "description": "Current game mode: free | career | challenge | dream." },
+        "activeHouseId": { "type": "string", "description": "ID of the currently active house." },
+        "completedMissionIds": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "List of completed and claimed mission IDs."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Gameplay, lighting, audio, and camera preferences."
+        },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp (serverTimestamp)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp (serverTimestamp)." }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "coins",
+        "xp",
+        "level",
+        "mode",
+        "activeHouseId",
+        "completedMissionIds",
+        "settings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "House": {
+      "title": "House",
+      "description": "A saved 3D house plot with floors, walls, roof configuration, and placed furniture.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique house document ID." },
+        "ownerId": { "type": "string", "description": "UID of the owning player." },
+        "name": { "type": "string", "description": "Display name of the house." },
+        "templateId": { "type": "string", "description": "Template identifier used to seed the plot." },
+        "gridCols": { "type": "number", "description": "Plot width in grid cells." },
+        "gridRows": { "type": "number", "description": "Plot depth in grid cells." },
+        "hasSecondStorey": { "type": "boolean", "description": "Whether the second storey is unlocked." },
+        "roofStyle": { "type": "string", "description": "Roof geometry style: none | flat | gabled | hip." },
+        "roofColor": { "type": "string", "description": "Hex color of the roof finish." },
+        "showRoof": { "type": "boolean", "description": "Whether the roof is currently visible." },
+        "floors": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "List of floor cell definitions."
+        },
+        "walls": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "List of wall segment definitions."
+        },
+        "items": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "List of placed furniture and exterior items."
+        },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp (serverTimestamp)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp (serverTimestamp)." }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "templateId",
+        "gridCols",
+        "gridRows",
+        "hasSecondStorey",
+        "roofStyle",
+        "roofColor",
+        "showRoof",
+        "floors",
+        "walls",
+        "items",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private player profile, progression, and settings. Strictly owner-only."
+    },
+    "/users/{userId}/houses/{houseId}": {
+      "schema": { "$ref": "#/entities/House" },
+      "description": "Saved 3D houses owned by the user. Strictly owner-only."
+    }
+  }
+}

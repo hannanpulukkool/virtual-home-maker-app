@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Catch-all default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Common helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 100
+        && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts == request.time;
+    }
+
+    function isValidNumberRange(n, minVal, maxVal) {
+      return (n is int || n is float) && n >= minVal && n <= maxVal;
+    }
+
+    function isValidMode(mode) {
+      return mode in ['free', 'career', 'challenge', 'dream'];
+    }
+
+    function isValidRoofStyle(style) {
+      return style in ['none', 'flat', 'gabled', 'hip'];
+    }
+
+    function isValidSettings(s) {
+      return s is map
+        && s.keys().hasAll([
+          'timeOfDay',
+          'autoDayNight',
+          'daySpeed',
+          'gridSnap',
+          'soundEnabled',
+          'soundVolume',
+          'cameraSensitivity',
+          'highQualityShadows',
+          'showGrid'
+        ])
+        && s.keys().hasOnly([
+          'timeOfDay',
+          'autoDayNight',
+          'daySpeed',
+          'gridSnap',
+          'soundEnabled',
+          'soundVolume',
+          'cameraSensitivity',
+          'highQualityShadows',
+          'showGrid'
+        ])
+        && isValidNumberRange(s.timeOfDay, 0, 24)
+        && s.autoDayNight is bool
+        && isValidNumberRange(s.daySpeed, 0, 60)
+        && s.gridSnap is bool
+        && s.soundEnabled is bool
+        && isValidNumberRange(s.soundVolume, 0, 1)
+        && isValidNumberRange(s.cameraSensitivity, 0.2, 5)
+        && s.highQualityShadows is bool
+        && s.showGrid is bool;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'coins',
+          'xp',
+          'level',
+          'mode',
+          'activeHouseId',
+          'completedMissionIds',
+          'settings',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'coins',
+          'xp',
+          'level',
+          'mode',
+          'activeHouseId',
+          'completedMissionIds',
+          'settings',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() <= 160
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && isValidNumberRange(data.coins, 0, 100000000)
+        && isValidNumberRange(data.xp, 0, 100000000)
+        && isValidNumberRange(data.level, 1, 1000)
+        && isValidMode(data.mode)
+        && isValidId(data.activeHouseId)
+        && data.completedMissionIds is list
+        && data.completedMissionIds.size() <= 50
+        && (data.completedMissionIds.size() == 0 || data.completedMissionIds[0] is string)
+        && isValidSettings(data.settings)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHouse(data, userId, houseId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'name',
+          'templateId',
+          'gridCols',
+          'gridRows',
+          'hasSecondStorey',
+          'roofStyle',
+          'roofColor',
+          'showRoof',
+          'floors',
+          'walls',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'name',
+          'templateId',
+          'gridCols',
+          'gridRows',
+          'hasSecondStorey',
+          'roofStyle',
+          'roofColor',
+          'showRoof',
+          'floors',
+          'walls',
+          'items',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string && data.id == houseId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 50
+        && data.gridCols is int && data.gridCols >= 4 && data.gridCols <= 24
+        && data.gridRows is int && data.gridRows >= 4 && data.gridRows <= 24
+        && data.hasSecondStorey is bool
+        && isValidRoofStyle(data.roofStyle)
+        && data.roofColor is string && data.roofColor.size() >= 4 && data.roofColor.size() <= 20
+        && data.showRoof is bool
+        && data.floors is list && data.floors.size() <= 450
+        && (data.floors.size() == 0 || data.floors[0] is map)
+        && data.walls is list && data.walls.size() <= 650
+        && (data.walls.size() == 0 || data.walls[0] is map)
+        && data.items is list && data.items.size() <= 250
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 3. Private User Profile & Game State (PII isolated, strictly owner-only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow delete: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && isValidTimestamp(incoming().createdAt)
+        && isValidTimestamp(incoming().updatedAt);
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && isValidTimestamp(incoming().updatedAt)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'photoURL',
+          'coins',
+          'xp',
+          'level',
+          'mode',
+          'activeHouseId',
+          'completedMissionIds',
+          'settings',
+          'updatedAt'
+        ]);
+
+      // 4. Saved 3D Houses Subcollection (strictly owner-only)
+      match /houses/{houseId} {
+        allow get: if isValidId(userId) && isValidId(houseId) && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isValidId(userId) && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidId(houseId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidHouse(incoming(), userId, houseId)
+          && isValidTimestamp(incoming().createdAt)
+          && isValidTimestamp(incoming().updatedAt);
+
+        allow update: if isValidId(userId) && isValidId(houseId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidHouse(incoming(), userId, houseId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && isValidTimestamp(incoming().updatedAt)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'templateId',
+            'gridCols',
+            'gridRows',
+            'hasSecondStorey',
+            'roofStyle',
+            'roofColor',
+            'showRoof',
+            'floors',
+            'walls',
+            'items',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(houseId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

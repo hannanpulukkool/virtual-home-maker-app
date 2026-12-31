@@ -57,6 +57,31 @@ interface PlacedEntry {
   hitMesh: THREE.Mesh;
 }
 
+interface OrientedCollider {
+  cx: number;
+  cz: number;
+  halfW: number;
+  halfD: number;
+  cosR: number;
+  sinR: number;
+  level: 0 | 1 | -1; // -1 = exterior (blocks on both floors)
+}
+
+const WALKABLE_CATALOG_IDS = new Set([
+  'area_rug',
+  'prayer_mat',
+  'pathway_stone',
+  'flower_bed',
+  'pendant_light',
+  'wall_art',
+  'prayer_frame',
+  'balloon_arch',
+  'stairs',
+]);
+
+const PLAYER_RADIUS = 0.36;
+const CAMERA_COLLISION_PAD = 0.35;
+
 export class HomeMakerEngine {
   private container: HTMLElement;
   private onSnapshot: (snap: EngineSnapshot) => void;
@@ -130,7 +155,40 @@ export class HomeMakerEngine {
   private placedMap = new Map<string, PlacedEntry>();
   private floorMeshList: THREE.Mesh[] = [];
   private wallMeshList: THREE.Mesh[] = [];
+  private colliders: OrientedCollider[] = [];
+  private collidersDirty = true;
   private particles: Particle[] = [];
+
+  // Interactive world state
+  private wallOpenMap = new Map<string, boolean>();
+  private wallAnimList: Array<{ key: string; pivot: THREE.Group; openAngle: number; cur: number }> = [];
+  private itemOpenTarget = new Map<string, boolean>();
+  private itemOpenCur = new Map<string, number>();
+  private lightOverride = new Map<string, boolean>(); // true = forced ON, false = forced OFF
+  private tvOnSet = new Set<string>();
+
+  // Player needs & activities
+  private energy = 100;
+  private hunger = 85;
+  private foodCount = 2;
+  private playerActivity: EngineSnapshot['playerActivity'] = 'none';
+  private activeSeatUid: string | null = null;
+  private activeCarUid: string | null = null;
+  private carDrive = new Map<string, { ox: number; oz: number; yaw: number; speed: number }>();
+  private activePoolUid: string | null = null;
+  private activeStoveUid: string | null = null;
+  private workProgress = 0;
+  private cookTimer = 0;
+  private sleepTimer = 0;
+  private splashTimer = 0;
+  private nearestPrompt: {
+    label: string;
+    secondaryLabel?: string;
+    kind: 'wall' | 'item';
+    targetKey: string;
+    action: () => void;
+    secondaryAction?: () => void;
+  } | null = null;
 
   // Game State
   private state: SavedGameState;
@@ -635,9 +693,14 @@ export class HomeMakerEngine {
     }
   }
 
+  private wallKey(seg: WallSegment): string {
+    return `${seg.level}:${seg.gx}:${seg.gz}:${seg.side}`;
+  }
+
   private rebuildWalls() {
     this.clearGroup(this.wallsGroup);
     this.wallMeshList = [];
+    this.wallAnimList = [];
     const h = this.activeHouse;
     const thick = 0.2;
     const frameMat = new THREE.MeshStandardMaterial({ color: '#2e343c', roughness: 0.36, metalness: 0.65 });
@@ -681,23 +744,86 @@ export class HomeMakerEngine {
       if (seg.kind === 'solid') {
         addPart(L, WALL_HEIGHT, thick, wallMat, 0, 0);
       } else if (seg.kind === 'door') {
-        // Left/right piers + lintel + wood door leaf + handle
+        // Left/right piers + lintel + hollow frame jambs + ajar hinged wood door leaf
         addPart(0.46, WALL_HEIGHT, thick, wallMat, -0.78, 0);
         addPart(0.46, WALL_HEIGHT, thick, wallMat, 0.78, 0);
         addPart(1.12, 0.92, thick, wallMat, 0, 2.28);
-        addPart(1.14, 2.28, thick + 0.04, frameMat, 0, 0, 0, false);
-        addPart(1.0, 2.2, 0.07, doorWood, 0, 0.02);
-        addPart(0.05, 0.18, 0.14, brass, 0.36, 1.0, 0, false);
+        // Hollow doorway casing (left/right jambs + header so opening is genuinely clear)
+        addPart(0.06, 2.28, thick + 0.04, frameMat, -0.54, 0, 0, false);
+        addPart(0.06, 2.28, thick + 0.04, frameMat, 0.54, 0, 0, false);
+        addPart(1.14, 0.06, thick + 0.04, frameMat, 0, 2.22, 0, false);
+        // Hinged door leaf (opens/closes smoothly via [E] interact)
+        const wKey = this.wallKey(seg);
+        const isOpen = this.wallOpenMap.get(wKey) ?? false;
+        const doorPivot = new THREE.Group();
+        doorPivot.position.set(-0.5, 0.02, 0);
+        doorPivot.rotation.y = isOpen ? Math.PI * 0.48 : 0;
+        const leaf = new THREE.Mesh(new THREE.BoxGeometry(0.98, 2.18, 0.065), doorWood);
+        leaf.position.set(0.49, 1.09, 0);
+        leaf.castShadow = true;
+        leaf.receiveShadow = true;
+        leaf.userData = { kind: 'wall', seg };
+        doorPivot.add(leaf);
+        const handle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.16, 0.14), brass);
+        handle.position.set(0.86, 1.02, 0);
+        handle.userData = { kind: 'wall', seg };
+        doorPivot.add(handle);
+        grp.add(doorPivot);
+        this.wallMeshList.push(leaf);
+        this.wallAnimList.push({
+          key: wKey,
+          pivot: doorPivot,
+          openAngle: Math.PI * 0.48,
+          cur: isOpen ? 1 : 0,
+        });
       } else if (seg.kind === 'window') {
+        const wKey = this.wallKey(seg);
+        const isOpen = this.wallOpenMap.get(wKey) ?? false;
         addPart(L, 0.92, thick, wallMat, 0, 0);
         addPart(L, 0.72, thick, wallMat, 0, 2.48);
         addPart(0.36, 1.56, thick, wallMat, -0.84, 0.92);
         addPart(0.36, 1.56, thick, wallMat, 0.84, 0.92);
-        // Sill & mullions
+        // Sill & casing
         addPart(1.38, 0.06, thick + 0.08, frameMat, 0, 0.89);
         addPart(1.36, 0.05, thick + 0.05, frameMat, 0, 2.45);
-        addPart(0.05, 1.56, thick + 0.04, frameMat, 0, 0.92);
-        addPart(1.32, 1.52, 0.03, this.windowGlowMat, 0, 0.92, 0, false);
+        // Left & right hinged window sashes (swing open with [E])
+        const leftSash = new THREE.Group();
+        leftSash.position.set(-0.66, 0.92, 0);
+        leftSash.rotation.y = isOpen ? -1.15 : 0;
+        const lGlass = new THREE.Mesh(new THREE.BoxGeometry(0.64, 1.5, 0.03), this.windowGlowMat);
+        lGlass.position.set(0.32, 0.75, 0);
+        lGlass.userData = { kind: 'wall', seg };
+        leftSash.add(lGlass);
+        const lBar = new THREE.Mesh(new THREE.BoxGeometry(0.05, 1.52, 0.05), frameMat);
+        lBar.position.set(0.64, 0.76, 0);
+        lBar.userData = { kind: 'wall', seg };
+        leftSash.add(lBar);
+        grp.add(leftSash);
+        this.wallAnimList.push({
+          key: wKey,
+          pivot: leftSash,
+          openAngle: -1.15,
+          cur: isOpen ? 1 : 0,
+        });
+
+        const rightSash = new THREE.Group();
+        rightSash.position.set(0.66, 0.92, 0);
+        rightSash.rotation.y = isOpen ? 1.15 : 0;
+        const rGlass = new THREE.Mesh(new THREE.BoxGeometry(0.64, 1.5, 0.03), this.windowGlowMat);
+        rGlass.position.set(-0.32, 0.75, 0);
+        rGlass.userData = { kind: 'wall', seg };
+        rightSash.add(rGlass);
+        const rBar = new THREE.Mesh(new THREE.BoxGeometry(0.05, 1.52, 0.05), frameMat);
+        rBar.position.set(-0.64, 0.76, 0);
+        rBar.userData = { kind: 'wall', seg };
+        rightSash.add(rBar);
+        grp.add(rightSash);
+        this.wallAnimList.push({
+          key: wKey,
+          pivot: rightSash,
+          openAngle: 1.15,
+          cur: isOpen ? 1 : 0,
+        });
       } else if (seg.kind === 'glass') {
         // Floor-to-ceiling architectural glass wall
         addPart(L, 0.14, thick, frameMat, 0, 0);
@@ -719,6 +845,7 @@ export class HomeMakerEngine {
 
       this.wallsGroup.add(grp);
     }
+    this.collidersDirty = true;
   }
 
   private rebuildRoof() {
@@ -799,6 +926,7 @@ export class HomeMakerEngine {
       this.spawnItemMesh(item, false);
     }
     this.updateSelectionRing();
+    this.collidersDirty = true;
   }
 
   private spawnItemMesh(item: PlacedItem, bounce: boolean) {
@@ -828,10 +956,22 @@ export class HomeMakerEngine {
       hitMesh,
     });
     this.applyNightGlowToEntry(this.placedMap.get(item.uid)!);
+    this.collidersDirty = true;
   }
 
   private rebuildActiveHouse() {
     this.selectedUid = null;
+    this.playerActivity = 'none';
+    this.activeCarUid = null;
+    this.activePoolUid = null;
+    this.activeSeatUid = null;
+    this.activeStoveUid = null;
+    this.workProgress = 0;
+    this.cookTimer = 0;
+    this.sleepTimer = 0;
+    this.nearestPrompt = null;
+    this.carDrive.clear();
+    this.avatar.root.visible = this.cameraMode === 'thirdPerson';
     this.rebuildPlotAndGrid();
     this.rebuildFloors();
     this.rebuildWalls();
@@ -851,13 +991,30 @@ export class HomeMakerEngine {
 
   private applyNightGlowToEntry(entry: PlacedEntry) {
     const night = this.isNightFactor();
-    const glowFactor = 0.12 + night * 0.88;
+    const override = this.lightOverride.get(entry.data.uid);
+    const isLightOn = override !== undefined ? override : night > 0.08;
+    const isTv = entry.data.catalogId === 'tv_unit';
+
+    if (isTv && entry.built.tvScreenMat) {
+      const tvOn = this.tvOnSet.has(entry.data.uid);
+      entry.built.tvScreenMat.emissiveIntensity = tvOn ? 1.15 : 0.04;
+      entry.built.tvScreenMat.color.setHex(tvOn ? 0xffffff : 0x1a2028);
+      return;
+    }
+
+    const glowFactor = override === true ? 1.0 : override === false ? 0.0 : 0.12 + night * 0.88;
     for (const em of entry.built.emissives) {
-      em.emissiveIntensity = 0.28 + night * 1.45;
+      if (override === false) {
+        em.emissiveIntensity = 0.02;
+      } else if (override === true) {
+        em.emissiveIntensity = 1.65;
+      } else {
+        em.emissiveIntensity = 0.28 + night * 1.45;
+      }
     }
     for (const pl of entry.built.pointLights) {
       const base = (pl.userData.baseIntensity as number) || 1.5;
-      pl.intensity = base * (night > 0.08 ? glowFactor : 0.12);
+      pl.intensity = isLightOn ? base * Math.max(override === true ? 1.0 : 0, glowFactor) : 0;
     }
   }
 
@@ -1343,6 +1500,7 @@ export class HomeMakerEngine {
           entry.data.x = THREE.MathUtils.clamp(snap ? Math.round(pt.x * 2) / 2 : pt.x, -20, 20);
           entry.data.z = THREE.MathUtils.clamp(snap ? Math.round(pt.z * 2) / 2 : pt.z, -20, 16);
           entry.built.group.position.set(entry.data.x, entry.data.y + 0.06, entry.data.z);
+          this.collidersDirty = true;
           this.updateSelectionRing();
           this.snapshotDirty = true;
         }
@@ -1427,10 +1585,17 @@ export class HomeMakerEngine {
     } else if (e.code === 'Delete' || e.code === 'Backspace') {
       if (this.selectedUid) this.deleteSelected();
     } else if (e.code === 'KeyQ') {
-      this.setActiveLevel(0);
+      if (this.playerActivity === 'none') this.setActiveLevel(0);
     } else if (e.code === 'KeyE') {
-      if (this.activeHouse.hasSecondStorey) this.setActiveLevel(1);
+      if (this.playerActivity !== 'none' || this.nearestPrompt) {
+        this.triggerPrimaryInteract();
+      } else if (this.activeHouse.hasSecondStorey) {
+        this.setActiveLevel(this.activeLevel === 0 ? 1 : 0);
+      }
+    } else if (e.code === 'KeyF') {
+      this.triggerSecondaryInteract();
     } else if (e.code === 'KeyV') {
+      if (this.playerActivity !== 'none') this.exitActivity();
       const next: CameraMode = this.cameraMode === 'orbit' ? 'firstPerson' : this.cameraMode === 'firstPerson' ? 'thirdPerson' : 'orbit';
       this.setCameraMode(next);
     }
@@ -1748,12 +1913,14 @@ export class HomeMakerEngine {
     this.avatar.root.visible = mode === 'thirdPerson';
     if (mode === 'firstPerson') {
       this.clearPreview();
-      this.playerPos.set(0, this.activeLevel * WALL_HEIGHT, 9.5);
+      this.playerPos.set(1.5, this.activeLevel * WALL_HEIGHT, 12.2);
+      this.resolvePlayerCollision(this.playerPos, this.activeLevel);
       this.playerYaw = 0;
-      this.playerPitch = 0.05;
+      this.playerPitch = 0.04;
       this.showToast('Walk mode: WASD move · Drag mouse look · Q/E floor level');
     } else if (mode === 'thirdPerson') {
-      this.playerPos.set(0, 0, 11.5);
+      this.playerPos.set(1.5, 0, 12.8);
+      this.resolvePlayerCollision(this.playerPos, this.activeLevel);
       this.playerYaw = Math.PI;
       this.orbitDistGoal = 9.5;
       this.orbitPitchGoal = 0.34;
@@ -1951,6 +2118,7 @@ export class HomeMakerEngine {
     if (!entry) return;
     entry.data.rotationY += deltaRad;
     entry.built.group.rotation.y = entry.data.rotationY;
+    this.collidersDirty = true;
     soundEngine.playClick();
     this.snapshotDirty = true;
   }
@@ -1961,6 +2129,7 @@ export class HomeMakerEngine {
     if (!entry) return;
     entry.data.scale = THREE.MathUtils.clamp(scale, 0.55, 1.85);
     entry.built.group.scale.setScalar(entry.data.scale);
+    this.collidersDirty = true;
     this.updateSelectionRing();
     this.snapshotDirty = true;
   }
@@ -1988,6 +2157,7 @@ export class HomeMakerEngine {
     entry.data.level = level;
     entry.data.y = level === 0 ? 0.03 : WALL_HEIGHT + 0.03;
     entry.built.group.position.y = entry.data.y;
+    this.collidersDirty = true;
     this.updateSelectionRing();
     soundEngine.playBuild();
     this.snapshotDirty = true;
@@ -2026,6 +2196,7 @@ export class HomeMakerEngine {
       this.spawnParticles(removed.x, removed.y + 0.5, removed.z, 0xef4444, 12);
       this.itemsGroup.remove(entry.built.group);
       this.placedMap.delete(removed.uid);
+      this.collidersDirty = true;
     }
     if (def && this.state.mode !== 'dream') {
       const refund = Math.round(def.price * 0.7);
@@ -2255,13 +2426,67 @@ export class HomeMakerEngine {
       if (this.clouds[i].position.x > 130) this.clouds[i].position.x = -130;
     }
 
-    // Animate swimming pool caustic ripples & placement bounces
-    this.placedMap.forEach((entry) => {
+    // Smoothly animate doors & window sashes
+    for (const wa of this.wallAnimList) {
+      const target = this.wallOpenMap.get(wa.key) ? 1 : 0;
+      if (Math.abs(wa.cur - target) > 0.002) {
+        wa.cur = THREE.MathUtils.damp(wa.cur, target, 8, dt);
+        wa.pivot.rotation.y = wa.cur * wa.openAngle;
+      }
+    }
+
+    // Animate pool water, cabinet/wardrobe/fridge doors, TV glow, disco lights, burners & bounces
+    this.placedMap.forEach((entry, uid) => {
       if (entry.built.waterMesh) {
         const mat = entry.built.waterMesh.material as THREE.MeshPhysicalMaterial;
         if (mat.map) {
           mat.map.offset.x = Math.sin(this.elapsed * 0.25) * 0.08;
           mat.map.offset.y = this.elapsed * 0.04;
+        }
+      }
+      if (entry.built.doorPivots) {
+        const target = this.itemOpenTarget.get(uid) ? 1 : 0;
+        const cur = this.itemOpenCur.get(uid) ?? 0;
+        const next = THREE.MathUtils.damp(cur, target, 8, dt);
+        if (Math.abs(next - cur) > 0.001) {
+          this.itemOpenCur.set(uid, next);
+          for (const dp of entry.built.doorPivots) {
+            if (dp.slideZ !== undefined) {
+              dp.pivot.position.z = 0.36 + next * dp.slideZ;
+            } else if (dp.axis === 'x') {
+              dp.pivot.rotation.x = next * dp.openAngle;
+            } else {
+              dp.pivot.rotation.y = next * dp.openAngle;
+            }
+          }
+          if (entry.built.interiorLight) {
+            entry.built.interiorLight.intensity = next * 2.4;
+          }
+        }
+      }
+      if (entry.built.tvScreenMat && this.tvOnSet.has(uid)) {
+        entry.built.tvScreenMat.emissiveIntensity = 1.0 + Math.sin(this.elapsed * 5.2) * 0.16;
+        const r = 0.85 + Math.sin(this.elapsed * 1.6) * 0.15;
+        const g = 0.88 + Math.sin(this.elapsed * 1.1 + 1.4) * 0.12;
+        const b = 0.92 + Math.cos(this.elapsed * 1.9) * 0.08;
+        entry.built.tvScreenMat.emissive.setRGB(r, g, b);
+      }
+      if (entry.built.discoRig) {
+        const override = this.lightOverride.get(uid);
+        const on = override !== undefined ? override : this.isNightFactor() > 0.08;
+        if (on) {
+          entry.built.discoRig.rotation.y += dt * 1.8;
+          const pLight = entry.built.pointLights[0];
+          if (pLight) {
+            const hue = (this.elapsed * 0.35) % 1;
+            pLight.color.setHSL(hue, 0.9, 0.6);
+          }
+        }
+      }
+      if (entry.built.burnerMats) {
+        const isCookingHere = this.playerActivity === 'cooking' && this.activeStoveUid === uid;
+        for (const bm of entry.built.burnerMats) {
+          bm.emissiveIntensity = THREE.MathUtils.damp(bm.emissiveIntensity, isCookingHere ? 2.2 : 0, 6, dt);
         }
       }
       if (entry.bounceT < 1) {
@@ -2270,6 +2495,11 @@ export class HomeMakerEngine {
         entry.built.group.scale.setScalar(entry.data.scale * s);
       }
     });
+
+    // Update ongoing player activities (needs, cooking, sleeping, working, swimming splashes)
+    if (this.screen === 'playing') {
+      this.updateActivities(dt);
+    }
 
     // Update particles
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -2362,58 +2592,971 @@ export class HomeMakerEngine {
       const cp = Math.cos(this.orbitPitch);
       this.camera.position.set(
         this.orbitTarget.x + Math.sin(this.orbitYaw) * cp * this.orbitDist,
-        this.orbitTarget.y + Math.sin(this.orbitPitch) * this.orbitDist,
+        Math.max(0.55, this.orbitTarget.y + Math.sin(this.orbitPitch) * this.orbitDist),
         this.orbitTarget.z + Math.cos(this.orbitYaw) * cp * this.orbitDist,
       );
       this.camera.lookAt(this.orbitTarget);
-    } else if (this.cameraMode === 'firstPerson') {
-      const moveSpeed = 5.4 * speedBoost * dt;
-      _v3A.set(-Math.sin(this.playerYaw), 0, -Math.cos(this.playerYaw));
-      _v3B.set(Math.cos(this.playerYaw), 0, -Math.sin(this.playerYaw));
-      if (fwd !== 0 || right !== 0) {
-        _v3C.set(0, 0, 0).addScaledVector(_v3A, fwd).addScaledVector(_v3B, right).normalize();
-        this.playerPos.addScaledVector(_v3C, moveSpeed);
-        this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, -28, 28);
-        this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, -26, 20);
-        this.walkBobPhase += dt * 10;
+    } else if (this.playerActivity === 'driving' && this.activeCarUid) {
+      const entry = this.placedMap.get(this.activeCarUid);
+      const drv = this.carDrive.get(this.activeCarUid);
+      if (entry && drv && entry.built.carRig) {
+        const accel = fwd * (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 13 : 8.5);
+        drv.speed = THREE.MathUtils.damp(drv.speed, accel, 4.5, dt);
+        if (Math.abs(drv.speed) > 0.25) {
+          const turnDir = drv.speed >= 0 ? -right : right;
+          drv.yaw += turnDir * dt * 1.9 * Math.min(1, Math.abs(drv.speed) / 4);
+        }
+        const localSin = Math.sin(drv.yaw);
+        const localCos = Math.cos(drv.yaw);
+        drv.ox = THREE.MathUtils.clamp(drv.ox + localSin * drv.speed * dt, -34, 34);
+        drv.oz = THREE.MathUtils.clamp(drv.oz + localCos * drv.speed * dt, -34, 34);
+
+        entry.built.carRig.position.set(drv.ox, 0, drv.oz);
+        entry.built.carRig.rotation.y = drv.yaw;
+        if (entry.built.carWheels) {
+          for (const w of entry.built.carWheels) {
+            w.rotation.x += drv.speed * dt * 2.2;
+          }
+        }
+
+        // World position & yaw of car for chase camera
+        const cosI = Math.cos(entry.data.rotationY);
+        const sinI = Math.sin(entry.data.rotationY);
+        const wx = entry.data.x + (drv.ox * cosI + drv.oz * sinI) * entry.data.scale;
+        const wz = entry.data.z + (-drv.ox * sinI + drv.oz * cosI) * entry.data.scale;
+        const wYaw = entry.data.rotationY + drv.yaw;
+        this.playerPos.set(wx, 0, wz);
+
+        this.orbitYaw = THREE.MathUtils.damp(this.orbitYaw, wYaw + Math.PI, 4.5, dt);
+        this.orbitTarget.set(wx, 1.3, wz);
+        const dist = 8.8;
+        const pitch = 0.27;
+        this.camera.position.set(
+          wx + Math.sin(this.orbitYaw) * Math.cos(pitch) * dist,
+          Math.max(1.2, 1.3 + Math.sin(pitch) * dist),
+          wz + Math.cos(this.orbitYaw) * Math.cos(pitch) * dist,
+        );
+        this.camera.lookAt(this.orbitTarget);
+        this.collidersDirty = true;
       }
-      const bob = fwd !== 0 || right !== 0 ? Math.sin(this.walkBobPhase) * 0.05 : 0;
-      this.camera.position.set(this.playerPos.x, this.playerPos.y + 1.68 + bob, this.playerPos.z);
+    } else if (this.cameraMode === 'firstPerson') {
+      if (this.playerActivity === 'none' || this.playerActivity === 'swimming') {
+        const moveSpeed = (this.playerActivity === 'swimming' ? 2.8 : 5.4 * speedBoost) * dt;
+        _v3A.set(-Math.sin(this.playerYaw), 0, -Math.cos(this.playerYaw));
+        _v3B.set(Math.cos(this.playerYaw), 0, -Math.sin(this.playerYaw));
+        if (fwd !== 0 || right !== 0) {
+          _v3C.set(0, 0, 0).addScaledVector(_v3A, fwd).addScaledVector(_v3B, right).normalize();
+          if (this.playerActivity === 'swimming') {
+            this.movePlayerInPool(_v3C, moveSpeed);
+          } else {
+            this.movePlayerWithCollision(_v3C, moveSpeed, -28, 28, -26, 20);
+            this.updateStairElevation();
+          }
+          this.walkBobPhase += dt * (this.playerActivity === 'swimming' ? 5 : 10);
+        } else if (this.playerActivity === 'none') {
+          this.resolvePlayerCollision(this.playerPos, this.activeLevel);
+        }
+      }
+      const bob =
+        this.playerActivity === 'swimming'
+          ? Math.sin(this.elapsed * 2.8) * 0.08
+          : this.playerActivity === 'none' && (fwd !== 0 || right !== 0)
+            ? Math.sin(this.walkBobPhase) * 0.05
+            : 0;
+      const eyeH = this.playerActivity === 'swimming' ? 1.15 : this.playerActivity === 'sitting_tv' || this.playerActivity === 'sitting_desk' || this.playerActivity === 'working' ? 1.24 : 1.68;
+      this.camera.position.set(this.playerPos.x, this.playerPos.y + eyeH + bob, this.playerPos.z);
       _euler.set(this.playerPitch, this.playerYaw, 0, 'YXZ');
       this.camera.quaternion.setFromEuler(_euler);
     } else if (this.cameraMode === 'thirdPerson') {
-      const moveSpeed = 5.8 * speedBoost * dt;
-      _v3A.set(-Math.sin(this.orbitYaw), 0, -Math.cos(this.orbitYaw));
-      _v3B.set(Math.cos(this.orbitYaw), 0, -Math.sin(this.orbitYaw));
-      const moving = fwd !== 0 || right !== 0;
+      const moving = (this.playerActivity === 'none' || this.playerActivity === 'swimming') && (fwd !== 0 || right !== 0);
       if (moving) {
+        const moveSpeed = (this.playerActivity === 'swimming' ? 3.0 : 5.8 * speedBoost) * dt;
+        _v3A.set(-Math.sin(this.orbitYaw), 0, -Math.cos(this.orbitYaw));
+        _v3B.set(Math.cos(this.orbitYaw), 0, -Math.sin(this.orbitYaw));
         _v3C.set(0, 0, 0).addScaledVector(_v3A, fwd).addScaledVector(_v3B, right).normalize();
-        this.playerPos.addScaledVector(_v3C, moveSpeed);
-        this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x, -26, 26);
-        this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z, -24, 20);
+        if (this.playerActivity === 'swimming') {
+          this.movePlayerInPool(_v3C, moveSpeed);
+        } else {
+          this.movePlayerWithCollision(_v3C, moveSpeed, -26, 26, -24, 20);
+          this.updateStairElevation();
+        }
         const targetYaw = Math.atan2(_v3C.x, _v3C.z);
         this.playerYaw = THREE.MathUtils.damp(this.playerYaw, targetYaw, 10, dt);
-        this.walkBobPhase += dt * 11;
+        this.walkBobPhase += dt * (this.playerActivity === 'swimming' ? 6 : 11);
+      } else if (this.playerActivity === 'none') {
+        this.resolvePlayerCollision(this.playerPos, this.activeLevel);
       }
+      const isSitting = this.playerActivity === 'sitting_tv' || this.playerActivity === 'sitting_desk' || this.playerActivity === 'working';
       const swing = moving ? Math.sin(this.walkBobPhase) * 0.55 : 0;
-      this.avatar.leftLeg.rotation.x = swing;
-      this.avatar.rightLeg.rotation.x = -swing;
-      this.avatar.leftArm.rotation.x = -swing * 0.8;
-      this.avatar.rightArm.rotation.x = swing * 0.8;
-      this.avatar.root.position.set(this.playerPos.x, this.activeLevel * WALL_HEIGHT + 0.02, this.playerPos.z);
+      this.avatar.leftLeg.rotation.x = isSitting ? -1.35 : swing;
+      this.avatar.rightLeg.rotation.x = isSitting ? -1.35 : -swing;
+      this.avatar.leftArm.rotation.x = isSitting ? -0.45 : -swing * 0.8;
+      this.avatar.rightArm.rotation.x = isSitting ? -0.45 : swing * 0.8;
+      const swimBob = this.playerActivity === 'swimming' ? Math.sin(this.elapsed * 2.8) * 0.08 : 0;
+      this.avatar.root.position.set(
+        this.playerPos.x,
+        this.playerPos.y + 0.02 + swimBob - (isSitting ? 0.34 : 0),
+        this.playerPos.z,
+      );
       this.avatar.root.rotation.y = this.playerYaw;
 
       this.orbitYaw = THREE.MathUtils.damp(this.orbitYaw, this.orbitYawGoal, 9, dt);
       this.orbitPitch = THREE.MathUtils.damp(this.orbitPitch, this.orbitPitchGoal, 9, dt);
       this.orbitDist = THREE.MathUtils.damp(this.orbitDist, this.orbitDistGoal, 9, dt);
-      this.orbitTarget.set(this.playerPos.x, this.activeLevel * WALL_HEIGHT + 1.5, this.playerPos.z);
+      this.orbitTarget.set(this.playerPos.x, this.playerPos.y + (isSitting ? 1.15 : 1.5), this.playerPos.z);
       const cp = Math.cos(this.orbitPitch);
-      this.camera.position.set(
+      _v3A.set(
         this.orbitTarget.x + Math.sin(this.orbitYaw) * cp * this.orbitDist,
-        this.orbitTarget.y + Math.sin(this.orbitPitch) * this.orbitDist,
+        Math.max(this.playerPos.y + 0.45, this.orbitTarget.y + Math.sin(this.orbitPitch) * this.orbitDist),
         this.orbitTarget.z + Math.cos(this.orbitYaw) * cp * this.orbitDist,
       );
+      this.applyCameraWallCollision(this.orbitTarget, _v3A);
+      this.camera.position.copy(_v3A);
       this.camera.lookAt(this.orbitTarget);
+    }
+
+    // Update contextual [E] interaction prompt for nearby objects & doors
+    if (this.screen === 'playing' && (this.cameraMode === 'firstPerson' || this.cameraMode === 'thirdPerson')) {
+      this.updateNearestPrompt();
+    } else if (this.nearestPrompt) {
+      this.nearestPrompt = null;
+      this.snapshotDirty = true;
+    }
+  }
+
+  // ---- Interactive Gameplay Actions ----
+
+  public triggerPrimaryInteract() {
+    if (this.playerActivity === 'sleeping') return;
+    if (this.playerActivity !== 'none') {
+      this.exitActivity();
+      return;
+    }
+    if (this.nearestPrompt) {
+      this.nearestPrompt.action();
+      this.snapshotDirty = true;
+    }
+  }
+
+  public triggerSecondaryInteract() {
+    if (this.playerActivity === 'sitting_desk') {
+      this.startJobShift();
+      return;
+    }
+    if (this.playerActivity === 'sitting_tv') {
+      this.toggleNearestTv();
+      return;
+    }
+    if (this.nearestPrompt?.secondaryAction) {
+      this.nearestPrompt.secondaryAction();
+      this.snapshotDirty = true;
+    }
+  }
+
+  public startJobShift() {
+    if (this.playerActivity !== 'sitting_desk') return;
+    if (this.energy < 15) {
+      this.showToast('Too tired to work! Sleep in a bed or eat a meal first.', 'error');
+      return;
+    }
+    this.playerActivity = 'working';
+    this.workProgress = 0;
+    soundEngine.playClick();
+    this.showToast('Working from your desk...');
+    this.snapshotDirty = true;
+  }
+
+  public eatMeal() {
+    if (this.foodCount <= 0) {
+      this.showToast('No meals left! Cook food at the stove first.', 'error');
+      return;
+    }
+    this.foodCount -= 1;
+    this.hunger = Math.min(100, this.hunger + 42);
+    this.energy = Math.min(100, this.energy + 18);
+    soundEngine.playMissionComplete();
+    this.spawnParticles(this.playerPos.x, this.playerPos.y + 1.3, this.playerPos.z, 0x34d399, 8);
+    this.showToast(`Yum! Meal eaten (+Hunger & Energy). ${this.foodCount} left.`, 'gold');
+    this.snapshotDirty = true;
+  }
+
+  public toggleNearestTv() {
+    let bestUid: string | null = null;
+    let bestDist = 10;
+    for (const it of this.activeHouse.items) {
+      if (it.catalogId !== 'tv_unit') continue;
+      if (it.level !== this.activeLevel) continue;
+      const d = Math.hypot(it.x - this.playerPos.x, it.z - this.playerPos.z);
+      if (d < bestDist) {
+        bestDist = d;
+        bestUid = it.uid;
+      }
+    }
+    if (!bestUid) {
+      this.showToast('No TV found on this floor.', 'error');
+      return;
+    }
+    const entry = this.placedMap.get(bestUid);
+    if (this.tvOnSet.has(bestUid)) {
+      this.tvOnSet.delete(bestUid);
+      this.showToast('TV turned OFF.');
+    } else {
+      this.tvOnSet.add(bestUid);
+      this.showToast('TV turned ON — enjoy the show!', 'gold');
+    }
+    if (entry) this.applyNightGlowToEntry(entry);
+    soundEngine.playClick();
+    this.snapshotDirty = true;
+  }
+
+  public exitActivity() {
+    const prev = this.playerActivity;
+    if (prev === 'driving' && this.activeCarUid) {
+      const entry = this.placedMap.get(this.activeCarUid);
+      const drv = this.carDrive.get(this.activeCarUid);
+      if (entry && drv) {
+        drv.speed = 0;
+        const cosI = Math.cos(entry.data.rotationY);
+        const sinI = Math.sin(entry.data.rotationY);
+        const wx = entry.data.x + (drv.ox * cosI + drv.oz * sinI) * entry.data.scale;
+        const wz = entry.data.z + (-drv.ox * sinI + drv.oz * cosI) * entry.data.scale;
+        const wYaw = entry.data.rotationY + drv.yaw;
+        // Step out cleanly on the driver side
+        this.playerPos.set(wx - Math.cos(wYaw) * 1.85, 0, wz + Math.sin(wYaw) * 1.85);
+      }
+      this.avatar.root.visible = this.cameraMode === 'thirdPerson';
+      this.activeCarUid = null;
+      this.orbitDistGoal = 9.5;
+      this.orbitPitchGoal = 0.34;
+      this.collidersDirty = true;
+      this.showToast('Parked & exited the car.');
+    } else if (prev === 'swimming' && this.activePoolUid) {
+      const pool = this.activeHouse.items.find((i) => i.uid === this.activePoolUid);
+      if (pool) {
+        const s = pool.scale || 1;
+        this.playerPos.set(pool.x, 0, pool.z + 2.35 * s);
+      } else {
+        this.playerPos.y = 0;
+      }
+      this.activePoolUid = null;
+      this.collidersDirty = true;
+      this.showToast('Stepped out of the pool.');
+    } else if (prev === 'sitting_tv' || prev === 'sitting_desk' || prev === 'working') {
+      if (this.activeSeatUid) {
+        const seat = this.activeHouse.items.find((i) => i.uid === this.activeSeatUid);
+        if (seat) {
+          const s = seat.scale || 1;
+          const off = 1.25 * s;
+          this.playerPos.x = seat.x + Math.sin(seat.rotationY) * off;
+          this.playerPos.z = seat.z + Math.cos(seat.rotationY) * off;
+          this.playerPos.y = seat.y;
+        }
+      }
+      this.activeSeatUid = null;
+      this.workProgress = 0;
+      this.resolvePlayerCollision(this.playerPos, this.activeLevel);
+    }
+    this.playerActivity = 'none';
+    soundEngine.playClick();
+    this.snapshotDirty = true;
+  }
+
+  private updateActivities(dt: number) {
+    // Gentle hunger & energy drain during play
+    if (this.playerActivity === 'none' || this.playerActivity === 'driving') {
+      this.hunger = Math.max(5, this.hunger - dt * 0.22);
+      this.energy = Math.max(10, this.energy - dt * 0.08);
+    }
+
+    if (this.playerActivity === 'sitting_tv') {
+      this.energy = Math.min(100, this.energy + dt * 4.5);
+    } else if (this.playerActivity === 'swimming') {
+      this.energy = Math.min(100, this.energy + dt * 2.5);
+      this.splashTimer += dt;
+      if (this.splashTimer > 0.35) {
+        this.splashTimer = 0;
+        this.spawnParticles(this.playerPos.x, 0.22, this.playerPos.z, 0x9be9ff, 3);
+      }
+    } else if (this.playerActivity === 'working') {
+      this.workProgress += dt / 3.2;
+      if (this.workProgress >= 1) {
+        this.workProgress = 0;
+        this.playerActivity = 'sitting_desk';
+        const pay = 500 + (this.state.level - 1) * 100;
+        this.state.coins += pay;
+        this.energy = Math.max(5, this.energy - 14);
+        this.hunger = Math.max(5, this.hunger - 10);
+        this.addXp(35);
+        soundEngine.playMissionComplete();
+        this.showToast(`Job complete! Earned +${pay.toLocaleString()} coins (+35 XP)`, 'gold');
+        saveGame(this.state);
+        this.onSaveHook?.(this.state, 'mission');
+        this.snapshotDirty = true;
+      }
+    } else if (this.playerActivity === 'cooking') {
+      this.cookTimer -= dt;
+      this.splashTimer += dt;
+      if (this.splashTimer > 0.22 && this.activeStoveUid) {
+        this.splashTimer = 0;
+        const st = this.activeHouse.items.find((i) => i.uid === this.activeStoveUid);
+        if (st) this.spawnParticles(st.x, st.y + 1.05, st.z, 0xf8fafc, 3);
+      }
+      if (this.cookTimer <= 0) {
+        this.playerActivity = 'none';
+        this.activeStoveUid = null;
+        this.foodCount += 2;
+        this.energy = Math.max(5, this.energy - 6);
+        soundEngine.playMissionComplete();
+        this.showToast(`Cooked fresh meal! Food stock: ${this.foodCount}`, 'gold');
+        this.snapshotDirty = true;
+      }
+    } else if (this.playerActivity === 'sleeping') {
+      this.sleepTimer -= dt;
+      if (this.sleepTimer <= 0) {
+        this.playerActivity = 'none';
+        this.energy = 100;
+        this.state.settings.timeOfDay = 7.2; // Fresh morning light
+        this.updateDayNightLighting(true);
+        soundEngine.playMissionComplete();
+        this.showToast('Good morning! Energy fully restored (100%).', 'gold');
+        this.snapshotDirty = true;
+      }
+    }
+  }
+
+  private movePlayerInPool(dir: THREE.Vector3, speed: number) {
+    if (!this.activePoolUid) return;
+    const pool = this.activeHouse.items.find((i) => i.uid === this.activePoolUid);
+    if (!pool) return;
+    const s = pool.scale || 1;
+    const cosR = Math.cos(pool.rotationY);
+    const sinR = Math.sin(pool.rotationY);
+    const nx = this.playerPos.x + dir.x * speed;
+    const nz = this.playerPos.z + dir.z * speed;
+    const dx = nx - pool.x;
+    const dz = nz - pool.z;
+    const lx = THREE.MathUtils.clamp(dx * cosR - dz * sinR, -2.3 * s, 2.3 * s);
+    const lz = THREE.MathUtils.clamp(dx * sinR + dz * cosR, -1.05 * s, 1.05 * s);
+    this.playerPos.x = pool.x + lx * cosR + lz * sinR;
+    this.playerPos.z = pool.z - lx * sinR + lz * cosR;
+    this.playerPos.y = -0.52;
+  }
+
+  private updateStairElevation() {
+    if (this.playerActivity !== 'none') return;
+    let onStairs = false;
+    for (const it of this.activeHouse.items) {
+      if (it.catalogId !== 'stairs') continue;
+      const s = it.scale || 1;
+      const cosR = Math.cos(it.rotationY);
+      const sinR = Math.sin(it.rotationY);
+      const dx = this.playerPos.x - it.x;
+      const dz = this.playerPos.z - it.z;
+      const lx = dx * cosR - dz * sinR;
+      const lz = dx * sinR + dz * cosR;
+      if (Math.abs(lx) <= 0.85 * s && Math.abs(lz) <= 1.85 * s) {
+        onStairs = true;
+        const t = THREE.MathUtils.clamp((1.65 * s - lz) / (3.3 * s), 0, 1);
+        this.playerPos.y = it.y + t * WALL_HEIGHT;
+        if (t > 0.78 && this.activeHouse.hasSecondStorey && this.activeLevel !== 1) {
+          this.activeLevel = 1;
+          this.snapshotDirty = true;
+        } else if (t < 0.22 && this.activeLevel !== 0) {
+          this.activeLevel = 0;
+          this.snapshotDirty = true;
+        }
+        break;
+      }
+    }
+    if (!onStairs) {
+      const targetY = this.activeLevel * WALL_HEIGHT;
+      if (Math.abs(this.playerPos.y - targetY) > 0.02) {
+        this.playerPos.y = targetY;
+      }
+    }
+  }
+
+  private updateNearestPrompt() {
+    if (this.playerActivity !== 'none') {
+      let label = 'Exit';
+      let secondaryLabel: string | undefined;
+      if (this.playerActivity === 'driving') label = 'Exit Car';
+      else if (this.playerActivity === 'swimming') label = 'Exit Pool';
+      else if (this.playerActivity === 'sitting_tv') {
+        label = 'Stand Up';
+        secondaryLabel = 'Toggle TV';
+      } else if (this.playerActivity === 'sitting_desk') {
+        label = 'Stand Up';
+        secondaryLabel = 'Work Job (+Coins)';
+      } else if (this.playerActivity === 'working') label = 'Stop Working';
+      else if (this.playerActivity === 'cooking') label = 'Cooking Meal...';
+      else if (this.playerActivity === 'sleeping') label = 'Sleeping...';
+
+      if (this.nearestPrompt?.targetKey !== `activity:${this.playerActivity}`) {
+        this.nearestPrompt = {
+          label,
+          secondaryLabel,
+          kind: 'item',
+          targetKey: `activity:${this.playerActivity}`,
+          action: () => this.exitActivity(),
+          secondaryAction:
+            this.playerActivity === 'sitting_desk'
+              ? () => this.startJobShift()
+              : this.playerActivity === 'sitting_tv'
+                ? () => this.toggleNearestTv()
+                : undefined,
+        };
+        this.snapshotDirty = true;
+      }
+      return;
+    }
+
+    const px = this.playerPos.x;
+    const pz = this.playerPos.z;
+    const h = this.activeHouse;
+
+    let best: typeof this.nearestPrompt = null;
+    let bestDist = 3.2;
+
+    // 1. Check nearby doors & windows on current level
+    for (const seg of h.walls) {
+      if (seg.level !== this.activeLevel) continue;
+      if (seg.kind !== 'door' && seg.kind !== 'window') continue;
+      const baseX = (seg.gx - h.gridCols / 2) * CELL_SIZE;
+      const baseZ = (seg.gz - h.gridRows / 2) * CELL_SIZE;
+      const wx = seg.side === 'N' ? baseX + CELL_SIZE / 2 : baseX;
+      const wz = seg.side === 'N' ? baseZ : baseZ + CELL_SIZE / 2;
+      const d = Math.hypot(px - wx, pz - wz);
+      if (d < bestDist && d < 2.65) {
+        bestDist = d;
+        const wKey = this.wallKey(seg);
+        const isOpen = this.wallOpenMap.get(wKey) ?? false;
+        best = {
+          label: seg.kind === 'door' ? (isOpen ? 'Close Door' : 'Open Door') : isOpen ? 'Close Window' : 'Open Window',
+          kind: 'wall',
+          targetKey: `wall:${wKey}:${isOpen ? 1 : 0}`,
+          action: () => {
+            const next = !(this.wallOpenMap.get(wKey) ?? false);
+            this.wallOpenMap.set(wKey, next);
+            this.collidersDirty = true;
+            soundEngine.playClick();
+            this.showToast(seg.kind === 'door' ? (next ? 'Door opened.' : 'Door closed.') : next ? 'Window opened.' : 'Window closed.');
+          },
+        };
+      }
+    }
+
+    // 2. Check nearby interactive items
+    for (const it of h.items) {
+      const def = ITEM_BY_ID[it.catalogId];
+      if (!def) continue;
+      if (!def.isExterior && it.level !== this.activeLevel) continue;
+
+      let ix = it.x;
+      let iz = it.z;
+      let reach = 3.0;
+      if (it.catalogId === 'parking_car') {
+        const drv = this.carDrive.get(it.uid);
+        if (drv) {
+          const cosI = Math.cos(it.rotationY);
+          const sinI = Math.sin(it.rotationY);
+          ix += (drv.ox * cosI + drv.oz * sinI) * it.scale;
+          iz += (-drv.ox * sinI + drv.oz * cosI) * it.scale;
+        }
+        reach = 3.8;
+      } else if (it.catalogId === 'swimming_pool') {
+        reach = 4.2;
+      } else if (it.catalogId === 'stairs') {
+        reach = 2.8;
+      }
+
+      const d = Math.hypot(px - ix, pz - iz);
+      if (d >= bestDist || d > reach) continue;
+
+      const isOpen = this.itemOpenTarget.get(it.uid) ?? false;
+      const entry = this.placedMap.get(it.uid);
+
+      if (it.catalogId === 'wardrobe' || it.catalogId === 'bookshelf') {
+        bestDist = d;
+        const name = it.catalogId === 'wardrobe' ? 'Almirah' : 'Shelf Cabinet';
+        best = {
+          label: isOpen ? `Close ${name}` : `Open ${name}`,
+          kind: 'item',
+          targetKey: `item:${it.uid}:${isOpen ? 1 : 0}`,
+          action: () => {
+            const next = !(this.itemOpenTarget.get(it.uid) ?? false);
+            this.itemOpenTarget.set(it.uid, next);
+            soundEngine.playClick();
+          },
+        };
+      } else if (it.catalogId === 'fridge') {
+        bestDist = d;
+        best = {
+          label: isOpen ? 'Close Fridge' : 'Open Fridge',
+          secondaryLabel: this.foodCount > 0 ? `Eat Meal (${this.foodCount})` : undefined,
+          kind: 'item',
+          targetKey: `item:${it.uid}:${isOpen ? 1 : 0}:${this.foodCount}`,
+          action: () => {
+            const next = !(this.itemOpenTarget.get(it.uid) ?? false);
+            this.itemOpenTarget.set(it.uid, next);
+            soundEngine.playClick();
+          },
+          secondaryAction: this.foodCount > 0 ? () => this.eatMeal() : undefined,
+        };
+      } else if (it.catalogId === 'kitchen_stove' || it.catalogId === 'bbq_grill') {
+        bestDist = d;
+        best = {
+          label: 'Cook Food (+2 Meals)',
+          secondaryLabel: it.catalogId === 'kitchen_stove' ? (isOpen ? 'Close Oven' : 'Open Oven') : undefined,
+          kind: 'item',
+          targetKey: `item:${it.uid}:${isOpen ? 1 : 0}:cook`,
+          action: () => {
+            this.playerActivity = 'cooking';
+            this.activeStoveUid = it.uid;
+            this.cookTimer = 1.9;
+            soundEngine.playBuild();
+            this.showToast('Cooking a delicious meal...');
+          },
+          secondaryAction:
+            it.catalogId === 'kitchen_stove'
+              ? () => {
+                  const next = !(this.itemOpenTarget.get(it.uid) ?? false);
+                  this.itemOpenTarget.set(it.uid, next);
+                  soundEngine.playClick();
+                }
+              : undefined,
+        };
+      } else if (it.catalogId === 'dining_table' || it.catalogId === 'party_table') {
+        bestDist = d;
+        best = {
+          label: this.foodCount > 0 ? `Eat Meal (${this.foodCount})` : 'Grab Party Snack',
+          kind: 'item',
+          targetKey: `item:${it.uid}:eat:${this.foodCount}`,
+          action: () => {
+            if (this.foodCount > 0) {
+              this.eatMeal();
+            } else {
+              this.hunger = Math.min(100, this.hunger + 22);
+              this.energy = Math.min(100, this.energy + 10);
+              soundEngine.playClick();
+              this.showToast('Enjoyed a light snack! (+Hunger)', 'gold');
+            }
+          },
+        };
+      } else if (it.catalogId === 'bed_queen') {
+        bestDist = d;
+        best = {
+          label: 'Sleep in Bed (Morning)',
+          kind: 'item',
+          targetKey: `item:${it.uid}:sleep`,
+          action: () => {
+            this.playerActivity = 'sleeping';
+            this.sleepTimer = 2.0;
+            soundEngine.playClick();
+            this.showToast('Sleeping peacefully...');
+          },
+        };
+      } else if (it.catalogId === 'study_desk') {
+        bestDist = d;
+        const override = this.lightOverride.get(it.uid);
+        const isLampOn = override !== undefined ? override : this.isNightFactor() > 0.08;
+        best = {
+          label: 'Sit & Work Job (+Coins)',
+          secondaryLabel: isLampOn ? 'Turn Lamp OFF' : 'Turn Lamp ON',
+          kind: 'item',
+          targetKey: `item:${it.uid}:desk:${isLampOn ? 1 : 0}`,
+          action: () => {
+            this.playerActivity = 'sitting_desk';
+            this.activeSeatUid = it.uid;
+            this.playerPos.set(
+              it.x + Math.sin(it.rotationY) * 0.88,
+              it.y,
+              it.z + Math.cos(it.rotationY) * 0.88,
+            );
+            this.playerYaw = it.rotationY;
+            soundEngine.playClick();
+            this.showToast('Seated at desk — press [F] or click Work Job to earn coins!');
+          },
+          secondaryAction: () => {
+            this.lightOverride.set(it.uid, !isLampOn);
+            if (entry) this.applyNightGlowToEntry(entry);
+            soundEngine.playClick();
+          },
+        };
+      } else if (it.catalogId === 'sofa_modern' || it.catalogId === 'sofa_sectional' || it.catalogId === 'armchair' || it.catalogId === 'prayer_cushion') {
+        bestDist = d;
+        best = {
+          label: it.catalogId === 'prayer_cushion' ? 'Sit Down & Rest' : 'Sit & Watch TV',
+          secondaryLabel: it.catalogId !== 'prayer_cushion' ? 'Toggle TV' : undefined,
+          kind: 'item',
+          targetKey: `item:${it.uid}:sofa`,
+          action: () => {
+            this.playerActivity = 'sitting_tv';
+            this.activeSeatUid = it.uid;
+            this.playerPos.set(
+              it.x + Math.sin(it.rotationY) * 0.25,
+              it.y + 0.05,
+              it.z + Math.cos(it.rotationY) * 0.25,
+            );
+            this.playerYaw = it.rotationY + Math.PI;
+            // Auto turn on nearby TV if off
+            const nearbyTv = this.activeHouse.items.find(
+              (t) => t.catalogId === 'tv_unit' && t.level === this.activeLevel && Math.hypot(t.x - it.x, t.z - it.z) < 8,
+            );
+            if (nearbyTv && it.catalogId !== 'prayer_cushion') {
+              this.tvOnSet.add(nearbyTv.uid);
+              const tvEntry = this.placedMap.get(nearbyTv.uid);
+              if (tvEntry) this.applyNightGlowToEntry(tvEntry);
+            }
+            soundEngine.playClick();
+            this.showToast(it.catalogId === 'prayer_cushion' ? 'Resting peacefully.' : 'Relaxing on the sofa watching TV!');
+          },
+          secondaryAction: it.catalogId !== 'prayer_cushion' ? () => this.toggleNearestTv() : undefined,
+        };
+      } else if (it.catalogId === 'tv_unit') {
+        bestDist = d;
+        const tvOn = this.tvOnSet.has(it.uid);
+        best = {
+          label: tvOn ? 'Turn TV OFF' : 'Turn TV ON',
+          kind: 'item',
+          targetKey: `item:${it.uid}:tv:${tvOn ? 1 : 0}`,
+          action: () => {
+            if (tvOn) this.tvOnSet.delete(it.uid);
+            else this.tvOnSet.add(it.uid);
+            if (entry) this.applyNightGlowToEntry(entry);
+            soundEngine.playClick();
+          },
+        };
+      } else if (
+        it.catalogId === 'floor_lamp' ||
+        it.catalogId === 'pendant_light' ||
+        it.catalogId === 'nightstand' ||
+        it.catalogId === 'prayer_lantern' ||
+        it.catalogId === 'party_lights' ||
+        it.catalogId === 'bollard_lamp' ||
+        it.catalogId === 'street_lamp'
+      ) {
+        bestDist = d;
+        const override = this.lightOverride.get(it.uid);
+        const isOn = override !== undefined ? override : this.isNightFactor() > 0.08;
+        best = {
+          label: isOn ? `Turn ${def.name} OFF` : `Turn ${def.name} ON`,
+          kind: 'item',
+          targetKey: `item:${it.uid}:lamp:${isOn ? 1 : 0}`,
+          action: () => {
+            this.lightOverride.set(it.uid, !isOn);
+            if (entry) this.applyNightGlowToEntry(entry);
+            soundEngine.playClick();
+          },
+        };
+      } else if (it.catalogId === 'parking_car') {
+        bestDist = d;
+        best = {
+          label: 'Drive Car',
+          kind: 'item',
+          targetKey: `item:${it.uid}:car`,
+          action: () => {
+            if (!this.carDrive.has(it.uid)) {
+              this.carDrive.set(it.uid, { ox: 0, oz: 0, yaw: 0, speed: 0 });
+            }
+            this.activeCarUid = it.uid;
+            this.playerActivity = 'driving';
+            this.avatar.root.visible = false;
+            this.collidersDirty = true;
+            soundEngine.playBuild();
+            this.showToast('Driving! WASD drive · Shift boost · [E] Exit Car', 'gold');
+          },
+        };
+      } else if (it.catalogId === 'swimming_pool') {
+        bestDist = d;
+        best = {
+          label: 'Swim in Pool',
+          kind: 'item',
+          targetKey: `item:${it.uid}:pool`,
+          action: () => {
+            this.activePoolUid = it.uid;
+            this.playerActivity = 'swimming';
+            this.playerPos.set(it.x, -0.52, it.z);
+            this.collidersDirty = true;
+            this.spawnParticles(it.x, 0.25, it.z, 0x9be9ff, 10);
+            soundEngine.playBuild();
+            this.showToast('Swimming! WASD swim around · [E] Exit Pool', 'gold');
+          },
+        };
+      } else if (it.catalogId === 'stairs' && this.activeHouse.hasSecondStorey) {
+        bestDist = d;
+        const goingUp = this.activeLevel === 0;
+        best = {
+          label: goingUp ? 'Climb Upstairs (2F)' : 'Go Downstairs (1F)',
+          kind: 'item',
+          targetKey: `item:${it.uid}:stairs:${this.activeLevel}`,
+          action: () => {
+            const nextLvl: 0 | 1 = goingUp ? 1 : 0;
+            this.activeLevel = nextLvl;
+            const s = it.scale || 1;
+            const lz = goingUp ? -2.15 * s : 2.15 * s;
+            this.playerPos.set(
+              it.x + lz * Math.sin(it.rotationY),
+              nextLvl * WALL_HEIGHT,
+              it.z + lz * Math.cos(it.rotationY),
+            );
+            this.resolvePlayerCollision(this.playerPos, nextLvl);
+            soundEngine.playClick();
+            this.showToast(goingUp ? 'Arrived on 2nd Floor!' : 'Arrived on 1st Floor!');
+          },
+        };
+      }
+    }
+
+    if (best?.targetKey !== this.nearestPrompt?.targetKey) {
+      this.nearestPrompt = best;
+      this.snapshotDirty = true;
+    }
+  }
+
+  private rebuildColliders() {
+    this.colliders = [];
+    this.collidersDirty = false;
+    const h = this.activeHouse;
+    const halfThick = 0.14;
+
+    const pushWallBox = (
+      segCx: number,
+      segCz: number,
+      cosR: number,
+      sinR: number,
+      localX: number,
+      halfW: number,
+      halfD: number,
+      level: 0 | 1,
+    ) => {
+      // Transform local (localX, 0) into world space
+      const cx = segCx + localX * cosR;
+      const cz = segCz - localX * sinR;
+      this.colliders.push({ cx, cz, halfW, halfD, cosR, sinR, level });
+    };
+
+    for (const seg of h.walls) {
+      const baseX = (seg.gx - h.gridCols / 2) * CELL_SIZE;
+      const baseZ = (seg.gz - h.gridRows / 2) * CELL_SIZE;
+      const isN = seg.side === 'N';
+      const segCx = isN ? baseX + CELL_SIZE / 2 : baseX;
+      const segCz = isN ? baseZ : baseZ + CELL_SIZE / 2;
+      const cosR = isN ? 1 : 0;
+      const sinR = isN ? 0 : 1;
+
+      if (seg.kind === 'door') {
+        // Left & right solid piers always block; center leaf blocks only when closed
+        pushWallBox(segCx, segCz, cosR, sinR, -0.78, 0.24, halfThick, seg.level);
+        pushWallBox(segCx, segCz, cosR, sinR, 0.78, 0.24, halfThick, seg.level);
+        const isOpen = this.wallOpenMap.get(this.wallKey(seg)) ?? false;
+        if (!isOpen) {
+          pushWallBox(segCx, segCz, cosR, sinR, 0, 0.56, halfThick * 0.75, seg.level);
+        }
+      } else if (seg.kind === 'archway') {
+        pushWallBox(segCx, segCz, cosR, sinR, -0.84, 0.19, halfThick, seg.level);
+        pushWallBox(segCx, segCz, cosR, sinR, 0.84, 0.19, halfThick, seg.level);
+      } else {
+        // Solid, window, glass wall, and balcony railing are all fully solid
+        pushWallBox(segCx, segCz, cosR, sinR, 0, CELL_SIZE / 2 + 0.06, halfThick, seg.level);
+      }
+    }
+
+    for (const it of h.items) {
+      if (WALKABLE_CATALOG_IDS.has(it.catalogId)) continue;
+      const def = ITEM_BY_ID[it.catalogId];
+      if (!def) continue;
+
+      const s = it.scale || 1;
+      const cosR = Math.cos(it.rotationY);
+      const sinR = Math.sin(it.rotationY);
+      const level: 0 | 1 | -1 = def.isExterior ? -1 : it.level;
+
+      if (it.catalogId === 'gazebo') {
+        // 4 corner posts are solid; interior patio under pergola stays walkable
+        for (const px of [-1.85 * s, 1.85 * s]) {
+          for (const pz of [-1.65 * s, 1.65 * s]) {
+            this.colliders.push({
+              cx: it.x + px * cosR + pz * sinR,
+              cz: it.z - px * sinR + pz * cosR,
+              halfW: 0.11 * s,
+              halfD: 0.11 * s,
+              cosR,
+              sinR,
+              level,
+            });
+          }
+        }
+        continue;
+      }
+
+      if (it.catalogId === 'tree_oak' || it.catalogId === 'tree_pine' || it.catalogId === 'tree_palm') {
+        // Tight trunk collider instead of blocking the whole canopy width
+        this.colliders.push({
+          cx: it.x,
+          cz: it.z,
+          halfW: 0.36 * s,
+          halfD: 0.36 * s,
+          cosR: 1,
+          sinR: 0,
+          level,
+        });
+        continue;
+      }
+
+      if (it.catalogId === 'parking_car') {
+        if (this.playerActivity === 'driving' && this.activeCarUid === it.uid) continue;
+        // Solid sedan body follows its driven position while driveway pad stays walkable
+        const drv = this.carDrive.get(it.uid);
+        const ox = drv ? drv.ox : 0;
+        const oz = drv ? drv.oz : 0;
+        const cx = it.x + (ox * cosR + oz * sinR) * s;
+        const cz = it.z + (-ox * sinR + oz * cosR) * s;
+        const wYaw = it.rotationY + (drv ? drv.yaw : 0);
+        this.colliders.push({
+          cx,
+          cz,
+          halfW: 0.98 * s,
+          halfD: 2.15 * s,
+          cosR: Math.cos(wYaw),
+          sinR: Math.sin(wYaw),
+          level,
+        });
+        continue;
+      }
+
+      if (it.catalogId === 'swimming_pool') {
+        if (this.playerActivity === 'swimming' && this.activePoolUid === it.uid) continue;
+        // Block the water basin when walking around the pool
+        this.colliders.push({
+          cx: it.x,
+          cz: it.z,
+          halfW: 2.85 * s,
+          halfD: 1.55 * s,
+          cosR,
+          sinR,
+          level,
+        });
+        continue;
+      }
+
+      if (it.catalogId === 'bollard_lamp' || it.catalogId === 'street_lamp') {
+        this.colliders.push({
+          cx: it.x,
+          cz: it.z,
+          halfW: 0.2 * s,
+          halfD: 0.2 * s,
+          cosR: 1,
+          sinR: 0,
+          level,
+        });
+        continue;
+      }
+
+      const [sw, , sd] = def.size;
+      this.colliders.push({
+        cx: it.x,
+        cz: it.z,
+        halfW: Math.max(0.18, (sw * s) / 2),
+        halfD: Math.max(0.18, (sd * s) / 2),
+        cosR,
+        sinR,
+        level,
+      });
+    }
+  }
+
+  private movePlayerWithCollision(
+    dir: THREE.Vector3,
+    totalDist: number,
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+  ) {
+    // Sub-step large moves so sprinting cannot tunnel through thin walls
+    const stepSize = PLAYER_RADIUS * 0.55;
+    const steps = Math.max(1, Math.ceil(totalDist / stepSize));
+    const perStep = totalDist / steps;
+    for (let i = 0; i < steps; i++) {
+      this.playerPos.x = THREE.MathUtils.clamp(this.playerPos.x + dir.x * perStep, minX, maxX);
+      this.playerPos.z = THREE.MathUtils.clamp(this.playerPos.z + dir.z * perStep, minZ, maxZ);
+      this.resolvePlayerCollision(this.playerPos, this.activeLevel);
+    }
+  }
+
+  private resolvePlayerCollision(pos: THREE.Vector3, level: 0 | 1) {
+    if (this.collidersDirty) {
+      this.rebuildColliders();
+    }
+    const r = PLAYER_RADIUS;
+    const rSq = r * r;
+
+    for (let iter = 0; iter < 3; iter++) {
+      let moved = false;
+      for (let i = 0; i < this.colliders.length; i++) {
+        const c = this.colliders[i];
+        if (c.level !== -1 && c.level !== level) continue;
+
+        const dx = pos.x - c.cx;
+        const dz = pos.z - c.cz;
+        // World -> local (inverse of Three.js Y-rotation)
+        const lx = dx * c.cosR - dz * c.sinR;
+        const lz = dx * c.sinR + dz * c.cosR;
+
+        // Fast broadphase reject
+        if (Math.abs(lx) > c.halfW + r || Math.abs(lz) > c.halfD + r) continue;
+
+        const clampedX = Math.max(-c.halfW, Math.min(c.halfW, lx));
+        const clampedZ = Math.max(-c.halfD, Math.min(c.halfD, lz));
+        const ox = lx - clampedX;
+        const oz = lz - clampedZ;
+        const distSq = ox * ox + oz * oz;
+
+        if (distSq >= rSq) continue;
+
+        let plx = 0;
+        let plz = 0;
+        if (distSq > 1e-8) {
+          const dist = Math.sqrt(distSq);
+          const push = r - dist;
+          plx = (ox / dist) * push;
+          plz = (oz / dist) * push;
+        } else {
+          // Center inside box: eject along shallowest axis
+          const penX = c.halfW - Math.abs(lx);
+          const penZ = c.halfD - Math.abs(lz);
+          if (penX < penZ) {
+            plx = (lx >= 0 ? 1 : -1) * (penX + r);
+          } else {
+            plz = (lz >= 0 ? 1 : -1) * (penZ + r);
+          }
+        }
+
+        // Local -> world push vector
+        pos.x += plx * c.cosR + plz * c.sinR;
+        pos.z += -plx * c.sinR + plz * c.cosR;
+        moved = true;
+      }
+      if (!moved) break;
+    }
+  }
+
+  private applyCameraWallCollision(target: THREE.Vector3, desiredPos: THREE.Vector3) {
+    if (this.wallMeshList.length === 0) return;
+    _v3B.subVectors(desiredPos, target);
+    const maxDist = _v3B.length();
+    if (maxDist < 0.01) return;
+    _v3B.divideScalar(maxDist);
+    this.raycaster.set(target, _v3B);
+    this.raycaster.near = 0.05;
+    this.raycaster.far = maxDist;
+    const hits = this.raycaster.intersectObjects(this.wallMeshList, false);
+    this.raycaster.near = 0;
+    this.raycaster.far = Infinity;
+    if (hits.length > 0) {
+      const safeDist = Math.max(0.85, hits[0].distance - CAMERA_COLLISION_PAD);
+      desiredPos.copy(target).addScaledVector(_v3B, safeDist);
     }
   }
 
@@ -2533,6 +3676,19 @@ export class HomeMakerEngine {
       settings: { ...this.state.settings },
       pointerLocked: this.pointerLocked,
       canUndo: this.undoStack.length > 0,
+      energy: Math.round(this.energy),
+      hunger: Math.round(this.hunger),
+      foodCount: this.foodCount,
+      playerActivity: this.playerActivity,
+      workProgress: this.workProgress,
+      activePrompt: this.nearestPrompt
+        ? {
+            label: this.nearestPrompt.label,
+            secondaryLabel: this.nearestPrompt.secondaryLabel,
+            kind: this.nearestPrompt.kind,
+          }
+        : null,
+      activeTvOn: this.tvOnSet.size > 0,
       stats,
     };
   }

@@ -1,6 +1,8 @@
 import { User as FirebaseUser } from 'firebase/auth';
 import { useEffect, useState } from 'react';
 import {
+  Briefcase,
+  Car,
   ChevronDown,
   ChevronUp,
   Coins,
@@ -28,9 +30,12 @@ import {
   Trophy,
   Undo2,
   User,
+  Utensils,
   Volume2,
   VolumeX,
+  Waves,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   CATALOG_ITEMS,
@@ -108,6 +113,25 @@ export function GameHud({ snap, engine, user, onOpenSettings }: GameHudProps) {
           <span className="text-slate-300 tabular-nums">Lvl {snap.level}</span>
           <span className="text-slate-500" aria-hidden="true">·</span>
           <span className="font-mono text-slate-300 tabular-nums">{formatClock(snap.timeOfDay)}</span>
+          <span className="text-slate-500" aria-hidden="true">·</span>
+          <span className="flex items-center gap-1 font-mono text-emerald-300 tabular-nums" title="Energy (sleep in bed to restore)">
+            <Zap className="h-3.5 w-3.5" />
+            {Math.round(snap.energy)}%
+          </span>
+          <span className="text-slate-500" aria-hidden="true">·</span>
+          <span className="flex items-center gap-1 font-mono text-orange-300 tabular-nums" title="Hunger (cook & eat food to restore)">
+            <Utensils className="h-3.5 w-3.5" />
+            {Math.round(snap.hunger)}%
+          </span>
+          {snap.foodCount > 0 && (
+            <button
+              onClick={() => engine?.eatMeal()}
+              title="Click to eat a cooked meal (+40% hunger, +10% energy)"
+              className="rounded border border-orange-400/50 bg-orange-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-orange-200 transition-colors hover:bg-orange-500/35"
+            >
+              Eat ({snap.foodCount})
+            </button>
+          )}
           {user && (
             <>
               <span className="text-slate-500" aria-hidden="true">·</span>
@@ -271,8 +295,120 @@ export function GameHud({ snap, engine, user, onOpenSettings }: GameHudProps) {
         </div>
       )}
 
-      {/* Bottom Area: Selected Object Bar + Collapsible Unified Dock */}
+      {/* Full-screen Sleep Overlay */}
+      {snap.playerActivity === 'sleeping' && (
+        <div
+          className="pointer-events-auto fixed inset-0 z-30 flex flex-col items-center justify-center gap-2 text-center"
+          style={{ backgroundColor: 'rgba(8, 12, 18, 0.92)' }}
+        >
+          <Moon className="h-8 w-8 text-amber-300" />
+          <p className="text-lg font-semibold text-white">Sleeping until morning...</p>
+          <p className="text-xs text-slate-400">Energy recharging to 100%</p>
+        </div>
+      )}
+
+      {/* Bottom Area: Active Prompts + Selected Object Bar + Collapsible Unified Dock */}
       <div className="flex flex-col items-center gap-2">
+        {/* Contextual Activity Status / Progress Bar */}
+        {snap.playerActivity === 'working' && (
+          <div
+            className="pointer-events-auto flex min-w-[260px] flex-col gap-1.5 rounded-lg border border-amber-400/60 px-4 py-2.5 text-xs text-white"
+            style={{ backgroundColor: 'rgba(15, 21, 28, 0.94)' }}
+          >
+            <div className="flex items-center justify-between gap-3">
+              <span className="flex items-center gap-1.5 font-semibold text-amber-300">
+                <Briefcase className="h-3.5 w-3.5" />
+                Working Job...
+              </span>
+              <span className="font-mono text-[11px] text-slate-200 tabular-nums">
+                {Math.round(snap.workProgress * 100)}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full bg-amber-400 transition-all duration-100"
+                style={{ width: `${Math.round(snap.workProgress * 100)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {snap.playerActivity === 'cooking' && (
+          <div
+            className="pointer-events-auto flex items-center gap-2 rounded-lg border border-orange-400/60 px-4 py-2 text-xs font-semibold text-orange-200"
+            style={{ backgroundColor: 'rgba(15, 21, 28, 0.94)' }}
+          >
+            <Utensils className="h-3.5 w-3.5" />
+            Cooking meal...
+          </div>
+        )}
+
+        {snap.playerActivity === 'driving' && (
+          <div
+            className="pointer-events-auto flex items-center gap-3 rounded-lg border border-sky-400/60 px-4 py-2 text-xs text-slate-100"
+            style={{ backgroundColor: 'rgba(15, 21, 28, 0.94)' }}
+          >
+            <span className="flex items-center gap-1.5 font-semibold text-sky-300">
+              <Car className="h-3.5 w-3.5" />
+              Driving
+            </span>
+            <span className="text-slate-300">WASD Drive · Shift Boost · [E] Exit Car</span>
+            <button
+              onClick={() => engine?.exitActivity()}
+              className="rounded bg-white/15 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-white/25"
+            >
+              Exit
+            </button>
+          </div>
+        )}
+
+        {snap.playerActivity === 'swimming' && (
+          <div
+            className="pointer-events-auto flex items-center gap-3 rounded-lg border border-cyan-400/60 px-4 py-2 text-xs text-slate-100"
+            style={{ backgroundColor: 'rgba(15, 21, 28, 0.94)' }}
+          >
+            <span className="flex items-center gap-1.5 font-semibold text-cyan-300">
+              <Waves className="h-3.5 w-3.5" />
+              Swimming
+            </span>
+            <span className="text-slate-300">WASD Swim · [E] Exit Pool</span>
+            <button
+              onClick={() => engine?.exitActivity()}
+              className="rounded bg-white/15 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-white/25"
+            >
+              Exit
+            </button>
+          </div>
+        )}
+
+        {/* Contextual Interactive [E] / [F] Prompt */}
+        {snap.activePrompt &&
+          snap.playerActivity !== 'sleeping' &&
+          snap.playerActivity !== 'cooking' &&
+          snap.playerActivity !== 'driving' &&
+          snap.playerActivity !== 'swimming' && (
+          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2">
+            <button
+              onClick={() => engine?.triggerPrimaryInteract()}
+              className="flex items-center gap-2 rounded-lg border border-amber-400/70 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:border-amber-300 hover:text-amber-200"
+              style={{ backgroundColor: 'rgba(15, 21, 28, 0.94)' }}
+            >
+              <span className="rounded bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950">E</span>
+              {snap.activePrompt.label}
+            </button>
+            {snap.activePrompt.secondaryLabel && (
+              <button
+                onClick={() => engine?.triggerSecondaryInteract()}
+                className="flex items-center gap-2 rounded-lg border border-white/25 px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:border-white/50 hover:text-white"
+                style={{ backgroundColor: 'rgba(15, 21, 28, 0.94)' }}
+              >
+                <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950">F</span>
+                {snap.activePrompt.secondaryLabel}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Contextual Selected Furniture Bar */}
         {snap.selectedItem && snap.selectedItemDef && (
           <div
@@ -653,7 +789,7 @@ export function GameHud({ snap, engine, user, onOpenSettings }: GameHudProps) {
               {/* FURNITURE SHOP TAB */}
               {activeTab === 'furnish' && (
                 <div className="space-y-2 py-0.5">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {(
                       [
                         { id: 'all', label: 'All' },
@@ -661,6 +797,8 @@ export function GameHud({ snap, engine, user, onOpenSettings }: GameHudProps) {
                         { id: 'bedroom', label: 'Bedroom' },
                         { id: 'kitchen', label: 'Kitchen & Dining' },
                         { id: 'bathroom', label: 'Bathroom' },
+                        { id: 'prayer', label: 'Prayer Hall' },
+                        { id: 'party', label: 'Party' },
                         { id: 'lighting', label: 'Lighting' },
                         { id: 'decor', label: 'Decor & Stairs' },
                       ] as Array<{ id: 'all' | ItemCategory; label: string }>

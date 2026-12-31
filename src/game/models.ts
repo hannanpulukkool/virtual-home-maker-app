@@ -2,11 +2,25 @@ import * as THREE from 'three';
 import { WALL_HEIGHT } from './catalog';
 import { TextureLibrary } from './textures';
 
+export interface DoorPivot {
+  pivot: THREE.Group;
+  axis: 'y' | 'x';
+  openAngle: number;
+  slideZ?: number;
+}
+
 export interface BuiltModel {
   group: THREE.Group;
   emissives: THREE.MeshStandardMaterial[];
   pointLights: THREE.PointLight[];
   waterMesh?: THREE.Mesh;
+  doorPivots?: DoorPivot[];
+  tvScreenMat?: THREE.MeshStandardMaterial;
+  interiorLight?: THREE.PointLight;
+  burnerMats?: THREE.MeshStandardMaterial[];
+  discoRig?: THREE.Group;
+  carRig?: THREE.Group;
+  carWheels?: THREE.Object3D[];
 }
 
 // Helper: creates a box mesh positioned with its bottom at yBottom
@@ -58,7 +72,14 @@ export function buildFurnitureModel(
   const group = new THREE.Group();
   const emissives: THREE.MeshStandardMaterial[] = [];
   const pointLights: THREE.PointLight[] = [];
+  const doorPivots: DoorPivot[] = [];
+  const burnerMats: THREE.MeshStandardMaterial[] = [];
+  const carWheels: THREE.Object3D[] = [];
   let waterMesh: THREE.Mesh | undefined;
+  let tvScreenMat: THREE.MeshStandardMaterial | undefined;
+  let interiorLight: THREE.PointLight | undefined;
+  let discoRig: THREE.Group | undefined;
+  let carRig: THREE.Group | undefined;
 
   const primary = stdMat(primaryHex, 0.78, 0.04);
   const darkWood = stdMat('#4a3525', 0.62, 0.05);
@@ -202,10 +223,11 @@ export function buildFurnitureModel(
         map: textures.getTvScreenTexture(),
         emissiveMap: textures.getTvScreenTexture(),
         emissive: 0xffffff,
-        emissiveIntensity: 0.45,
+        emissiveIntensity: 0.12,
         roughness: 0.22,
         metalness: 0.15,
       });
+      tvScreenMat = tvMat;
       emissives.push(tvMat);
       const screen = new THREE.Mesh(new THREE.PlaneGeometry(1.58, 0.86), tvMat);
       screen.position.set(0, 1.17, -0.055);
@@ -234,6 +256,22 @@ export function buildFurnitureModel(
           }
         }
       }
+      // Interactive hinged glass/wood cabinet doors on lower half of bookshelf
+      const leftShelfPivot = new THREE.Group();
+      leftShelfPivot.position.set(-0.67, 0.08, 0.2);
+      leftShelfPivot.add(box(0.66, 0.94, 0.03, wood, 0.33, 0, 0));
+      leftShelfPivot.add(box(0.48, 0.72, 0.035, glass, 0.33, 0.11, 0, false));
+      leftShelfPivot.add(box(0.03, 0.18, 0.04, brass, 0.59, 0.38, 0.025));
+      group.add(leftShelfPivot);
+      doorPivots.push({ pivot: leftShelfPivot, axis: 'y', openAngle: -1.85 });
+
+      const rightShelfPivot = new THREE.Group();
+      rightShelfPivot.position.set(0.67, 0.08, 0.2);
+      rightShelfPivot.add(box(0.66, 0.94, 0.03, wood, -0.33, 0, 0));
+      rightShelfPivot.add(box(0.48, 0.72, 0.035, glass, -0.33, 0.11, 0, false));
+      rightShelfPivot.add(box(0.03, 0.18, 0.04, brass, -0.59, 0.38, 0.025));
+      group.add(rightShelfPivot);
+      doorPivots.push({ pivot: rightShelfPivot, axis: 'y', openAngle: 1.85 });
       break;
     }
 
@@ -286,13 +324,41 @@ export function buildFurnitureModel(
 
     case 'wardrobe': {
       const wood = stdMat(primaryHex, 0.56, 0.05);
+      const inner = stdMat('#30251c', 0.85, 0.02);
       group.add(box(1.78, 0.1, 0.62, darkWood, 0, 0, 0));
-      group.add(box(1.78, 2.08, 0.6, wood, 0, 0.1, 0));
-      group.add(box(0.85, 1.98, 0.03, wood, -0.44, 0.15, 0.31));
-      group.add(box(0.85, 1.98, 0.03, wood, 0.44, 0.15, 0.31));
-      group.add(box(0.03, 0.44, 0.04, brass, -0.06, 0.92, 0.33));
-      group.add(box(0.03, 0.44, 0.04, brass, 0.06, 0.92, 0.33));
+      // Hollow carcass (left, right, back, shelf, hanging rod + clothes)
+      group.add(box(0.08, 2.08, 0.6, wood, -0.85, 0.1, 0));
+      group.add(box(0.08, 2.08, 0.6, wood, 0.85, 0.1, 0));
+      group.add(box(1.78, 2.08, 0.06, inner, 0, 0.1, -0.27));
+      group.add(box(1.62, 0.04, 0.52, wood, 0, 0.56, 0));
+      group.add(box(1.62, 0.04, 0.52, wood, 0, 1.72, 0));
+      // Hanging steel rod & folded clothes
+      const rod = cyl(0.02, 0.02, 1.6, 10, steel, 0, 1.56, 0);
+      rod.rotation.z = Math.PI / 2;
+      rod.position.y = 1.58;
+      group.add(rod);
+      const shirtCols = ['#3c6e8f', '#8c3b4a', '#d7d1c7', '#4a6e54', '#c9a66b'];
+      for (let i = 0; i < 5; i++) {
+        group.add(box(0.18, 0.62, 0.34, stdMat(shirtCols[i], 0.88, 0), -0.5 + i * 0.24, 0.94, 0));
+      }
+      group.add(box(0.42, 0.16, 0.36, stdMat('#dfd9cf', 0.9, 0), -0.42, 0.6, 0));
+      group.add(box(0.42, 0.16, 0.36, stdMat('#64748b', 0.9, 0), 0.36, 0.6, 0));
       group.add(box(1.82, 0.06, 0.64, darkWood, 0, 2.18, 0));
+
+      // Interactive hinged left & right doors
+      const leftDoor = new THREE.Group();
+      leftDoor.position.set(-0.84, 0.14, 0.3);
+      leftDoor.add(box(0.83, 1.98, 0.035, wood, 0.415, 0, 0));
+      leftDoor.add(box(0.03, 0.44, 0.04, brass, 0.76, 0.82, 0.025));
+      group.add(leftDoor);
+      doorPivots.push({ pivot: leftDoor, axis: 'y', openAngle: -1.9 });
+
+      const rightDoor = new THREE.Group();
+      rightDoor.position.set(0.84, 0.14, 0.3);
+      rightDoor.add(box(0.83, 1.98, 0.035, wood, -0.415, 0, 0));
+      rightDoor.add(box(0.03, 0.44, 0.04, brass, -0.76, 0.82, 0.025));
+      group.add(rightDoor);
+      doorPivots.push({ pivot: rightDoor, axis: 'y', openAngle: 1.9 });
       break;
     }
 
@@ -379,12 +445,26 @@ export function buildFurnitureModel(
     case 'kitchen_stove': {
       const body = stdMat(primaryHex, 0.36, 0.65);
       group.add(box(1.02, 0.9, 0.68, body, 0, 0, 0));
-      group.add(box(0.84, 0.48, 0.03, glass, 0, 0.2, 0.345));
-      group.add(box(0.68, 0.03, 0.05, steel, 0, 0.72, 0.37));
-      // 4 burners
+      // Interactive oven door hinged at bottom
+      const ovenPivot = new THREE.Group();
+      ovenPivot.position.set(0, 0.16, 0.345);
+      ovenPivot.add(box(0.88, 0.54, 0.04, body, 0, 0, 0));
+      ovenPivot.add(box(0.74, 0.36, 0.045, glass, 0, 0.08, 0, false));
+      ovenPivot.add(box(0.68, 0.03, 0.05, steel, 0, 0.46, 0.03));
+      group.add(ovenPivot);
+      doorPivots.push({ pivot: ovenPivot, axis: 'x', openAngle: 1.35 });
+      // 4 burners with cooking glow materials
       const burnerCoords = [[-0.25, -0.14], [0.25, -0.14], [-0.25, 0.14], [0.25, 0.14]];
       for (const [bx, bz] of burnerCoords) {
-        group.add(cyl(0.11, 0.12, 0.03, 14, darkMetal, bx, 0.9, bz));
+        const bm = new THREE.MeshStandardMaterial({
+          color: '#2c3138',
+          emissive: 0xff5a1f,
+          emissiveIntensity: 0,
+          roughness: 0.4,
+          metalness: 0.7,
+        });
+        burnerMats.push(bm);
+        group.add(cyl(0.11, 0.12, 0.03, 14, bm, bx, 0.9, bz));
       }
       // Overhead chimney hood
       group.add(box(1.04, 0.14, 0.54, steel, 0, 1.68, -0.07));
@@ -394,15 +474,49 @@ export function buildFurnitureModel(
 
     case 'fridge': {
       const metal = stdMat(primaryHex, 0.26, 0.76);
-      group.add(box(0.98, 1.92, 0.76, metal, 0, 0.02, 0));
-      group.add(box(0.46, 1.18, 0.04, metal, -0.24, 0.72, 0.39));
-      group.add(box(0.46, 1.18, 0.04, metal, 0.24, 0.72, 0.39));
-      group.add(box(0.94, 0.64, 0.04, metal, 0, 0.06, 0.39));
-      group.add(box(0.03, 0.48, 0.04, darkMetal, -0.06, 0.98, 0.43));
-      group.add(box(0.03, 0.48, 0.04, darkMetal, 0.06, 0.98, 0.43));
-      group.add(box(0.48, 0.03, 0.04, darkMetal, 0, 0.62, 0.43));
-      // Water dispenser recess
-      group.add(box(0.18, 0.26, 0.02, darkMetal, -0.28, 1.14, 0.415));
+      const interiorMat = new THREE.MeshStandardMaterial({
+        color: '#f2f7fb',
+        emissive: 0xdff2ff,
+        emissiveIntensity: 0.32,
+        roughness: 0.4,
+      });
+      // Outer shell + bright interior shelves & food props
+      group.add(box(0.98, 1.92, 0.7, metal, 0, 0.02, -0.03));
+      group.add(box(0.86, 1.12, 0.03, interiorMat, 0, 0.74, 0.31, false));
+      group.add(box(0.84, 0.03, 0.38, glass, 0, 1.12, 0.16, false));
+      group.add(box(0.84, 0.03, 0.38, glass, 0, 1.44, 0.16, false));
+      // Milk carton, juice bottle & fruit bowl inside
+      group.add(box(0.12, 0.24, 0.1, stdMat('#ffffff', 0.4, 0.05), -0.22, 1.15, 0.2));
+      group.add(cyl(0.05, 0.05, 0.24, 10, stdMat('#f97316', 0.35, 0.05), 0.18, 1.15, 0.2));
+      group.add(cyl(0.14, 0.1, 0.08, 12, ceramic, 0, 0.78, 0.22));
+      const fLight = new THREE.PointLight(0xeef8ff, 0, 4.2, 2);
+      fLight.position.set(0, 1.45, 0.45);
+      group.add(fLight);
+      interiorLight = fLight;
+
+      // Interactive French doors
+      const fLeft = new THREE.Group();
+      fLeft.position.set(-0.47, 0.72, 0.36);
+      fLeft.add(box(0.46, 1.18, 0.045, metal, 0.23, 0, 0));
+      fLeft.add(box(0.03, 0.48, 0.04, darkMetal, 0.4, 0.26, 0.035));
+      fLeft.add(box(0.18, 0.26, 0.02, darkMetal, 0.2, 0.42, 0.028));
+      group.add(fLeft);
+      doorPivots.push({ pivot: fLeft, axis: 'y', openAngle: -1.85 });
+
+      const fRight = new THREE.Group();
+      fRight.position.set(0.47, 0.72, 0.36);
+      fRight.add(box(0.46, 1.18, 0.045, metal, -0.23, 0, 0));
+      fRight.add(box(0.03, 0.48, 0.04, darkMetal, -0.4, 0.26, 0.035));
+      group.add(fRight);
+      doorPivots.push({ pivot: fRight, axis: 'y', openAngle: 1.85 });
+
+      // Lower freezer drawer (slides forward when open)
+      const freezer = new THREE.Group();
+      freezer.position.set(0, 0.06, 0.36);
+      freezer.add(box(0.94, 0.62, 0.045, metal, 0, 0, 0));
+      freezer.add(box(0.48, 0.03, 0.04, darkMetal, 0, 0.52, 0.035));
+      group.add(freezer);
+      doorPivots.push({ pivot: freezer, axis: 'x', openAngle: 0, slideZ: 0.34 });
       break;
     }
 
@@ -640,32 +754,40 @@ export function buildFurnitureModel(
         clearcoatRoughness: 0.12,
       });
       const tire = stdMat('#1f2328', 0.88, 0.05);
-      // Paved driveway pad
+      // Paved driveway pad remains stationary when driving the car!
       group.add(box(3.2, 0.06, 5.4, pad, 0, 0, 0, false));
+
+      const rig = new THREE.Group();
+      carRig = rig;
       // Sedan body (composite 10+ parts)
-      group.add(box(1.78, 0.48, 4.18, paint, 0, 0.28, 0));
-      group.add(box(1.62, 0.44, 2.1, paint, 0, 0.74, -0.18));
+      rig.add(box(1.78, 0.48, 4.18, paint, 0, 0.28, 0));
+      rig.add(box(1.62, 0.44, 2.1, paint, 0, 0.74, -0.18));
       // Dark tinted greenhouse windows
-      group.add(box(1.64, 0.34, 1.92, darkMetal, 0, 0.78, -0.18));
+      rig.add(box(1.64, 0.34, 1.92, darkMetal, 0, 0.78, -0.18));
       // 4 wheels + alloys
       const wheelPos = [[-0.86, -1.28], [0.86, -1.28], [-0.86, 1.28], [0.86, 1.28]];
       for (const [wx, wz] of wheelPos) {
-        const w = cyl(0.32, 0.32, 0.24, 16, tire, wx, 0.06, wz);
+        const wGrp = new THREE.Group();
+        wGrp.position.set(wx, 0.32, wz);
+        const w = cyl(0.32, 0.32, 0.24, 16, tire, 0, -0.16, 0);
         w.rotation.z = Math.PI / 2;
-        w.position.y = 0.32;
-        group.add(w);
-        const rim = cyl(0.18, 0.18, 0.26, 10, steel, wx, 0.14, wz);
+        w.position.y = 0;
+        wGrp.add(w);
+        const rim = cyl(0.18, 0.18, 0.26, 10, steel, 0, -0.13, 0);
         rim.rotation.z = Math.PI / 2;
-        rim.position.y = 0.32;
-        group.add(rim);
+        rim.position.y = 0;
+        wGrp.add(rim);
+        rig.add(wGrp);
+        carWheels.push(wGrp);
       }
       // Headlights & taillights
       const hlMat = makeLampGlow(0xfff4d6, 0.9, 6.0, 0.56, 0, 2.2);
-      group.add(box(0.36, 0.11, 0.05, hlMat, -0.58, 0.52, 2.09, false));
-      group.add(box(0.36, 0.11, 0.05, hlMat, 0.58, 0.52, 2.09, false));
+      rig.add(box(0.36, 0.11, 0.05, hlMat, -0.58, 0.52, 2.09, false));
+      rig.add(box(0.36, 0.11, 0.05, hlMat, 0.58, 0.52, 2.09, false));
       const tlMat = stdMat('#c83430', 0.3, 0.2);
-      group.add(box(0.42, 0.1, 0.05, tlMat, -0.56, 0.56, -2.09, false));
-      group.add(box(0.42, 0.1, 0.05, tlMat, 0.56, 0.56, -2.09, false));
+      rig.add(box(0.42, 0.1, 0.05, tlMat, -0.56, 0.56, -2.09, false));
+      rig.add(box(0.42, 0.1, 0.05, tlMat, 0.56, 0.56, -2.09, false));
+      group.add(rig);
       break;
     }
 
@@ -811,12 +933,335 @@ export function buildFurnitureModel(
       break;
     }
 
+    // ---- Prayer Hall Models ----
+    case 'prayer_mat': {
+      const base = stdMat(primaryHex, 0.95, 0.0);
+      const gold = stdMat('#d4af55', 0.65, 0.22);
+      group.add(box(0.98, 0.02, 1.56, gold, 0, 0.008, 0, false));
+      group.add(box(0.86, 0.025, 1.44, base, 0, 0.01, 0, false));
+      // Mihrab arch motif
+      group.add(box(0.46, 0.028, 0.88, gold, 0, 0.012, -0.05, false));
+      group.add(box(0.38, 0.03, 0.78, base, 0, 0.014, -0.02, false));
+      const arch = cyl(0.21, 0.21, 0.03, 18, gold, 0, 0.014, -0.44, false);
+      group.add(arch);
+      // Tassels along both ends
+      for (let i = -3; i <= 3; i++) {
+        group.add(box(0.03, 0.015, 0.09, gold, i * 0.13, 0.008, -0.82, false));
+        group.add(box(0.03, 0.015, 0.09, gold, i * 0.13, 0.008, 0.82, false));
+      }
+      break;
+    }
+
+    case 'quran_stand': {
+      const wood = stdMat(primaryHex, 0.54, 0.06);
+      const leftLeg = box(0.46, 0.035, 0.52, wood, 0, 0.24, 0);
+      leftLeg.rotation.z = Math.PI / 5;
+      group.add(leftLeg);
+      const rightLeg = box(0.46, 0.035, 0.52, wood, 0, 0.24, 0);
+      rightLeg.rotation.z = -Math.PI / 5;
+      group.add(rightLeg);
+      // Open gilded book resting on cradle
+      const cover = stdMat('#1b5e4c', 0.5, 0.15);
+      const page = stdMat('#f8f3e3', 0.86, 0.0);
+      const bLeft = box(0.2, 0.025, 0.3, page, -0.095, 0.43, 0);
+      bLeft.rotation.z = 0.55;
+      group.add(bLeft);
+      const bRight = box(0.2, 0.025, 0.3, page, 0.095, 0.43, 0);
+      bRight.rotation.z = -0.55;
+      group.add(bRight);
+      group.add(box(0.42, 0.02, 0.32, cover, 0, 0.36, 0));
+      break;
+    }
+
+    case 'prayer_cushion': {
+      const fabric = stdMat(primaryHex, 0.9, 0.0);
+      const trim = stdMat('#d4af55', 0.55, 0.2);
+      group.add(box(1.26, 0.16, 0.68, fabric, 0, 0, 0));
+      group.add(box(1.28, 0.03, 0.7, trim, 0, 0.14, 0));
+      group.add(box(1.26, 0.3, 0.18, fabric, 0, 0.16, -0.25));
+      for (const sx of [-0.52, 0.52]) {
+        const bolster = cyl(0.11, 0.11, 0.56, 14, trim, sx, 0.16, 0.05);
+        bolster.rotation.x = Math.PI / 2;
+        bolster.position.y = 0.26;
+        group.add(bolster);
+      }
+      break;
+    }
+
+    case 'prayer_lantern': {
+      const metal = stdMat(primaryHex, 0.28, 0.85);
+      group.add(cyl(0.16, 0.22, 0.12, 8, metal, 0, 0, 0));
+      group.add(cyl(0.035, 0.045, 0.58, 10, metal, 0, 0.12, 0));
+      group.add(cyl(0.19, 0.14, 0.1, 8, metal, 0, 0.7, 0));
+      const glow = makeLampGlow(0xffd27a, 2.2, 10.0, 0.95, 0, 0);
+      group.add(cyl(0.15, 0.15, 0.32, 6, glow, 0, 0.8, 0, false));
+      group.add(cyl(0.04, 0.2, 0.24, 8, metal, 0, 1.12, 0));
+      break;
+    }
+
+    case 'prayer_frame': {
+      const frame = stdMat(primaryHex, 0.3, 0.78);
+      const bg = stdMat('#133e34', 0.65, 0.06);
+      group.add(box(1.22, 0.86, 0.05, frame, 0, 1.4, 0));
+      group.add(box(1.06, 0.7, 0.06, bg, 0, 1.48, 0.005));
+      const moon = cyl(0.2, 0.2, 0.03, 24, frame, -0.02, 1.83, 0.04);
+      moon.rotation.x = Math.PI / 2;
+      group.add(moon);
+      const cut = cyl(0.16, 0.16, 0.035, 24, bg, 0.05, 1.85, 0.044, false);
+      cut.rotation.x = Math.PI / 2;
+      group.add(cut);
+      break;
+    }
+
+    // ---- Party Models ----
+    case 'balloon_arch': {
+      const colors = [primaryHex, '#fbbf24', '#38bdf8', '#f472b6', '#a855f7', '#34d399'];
+      const base = stdMat('#e2e8f0', 0.5, 0.1);
+      group.add(cyl(0.22, 0.24, 0.12, 14, base, -1.25, 0, 0));
+      group.add(cyl(0.22, 0.24, 0.12, 14, base, 1.25, 0, 0));
+      for (let i = 0; i <= 14; i++) {
+        const t = i / 14;
+        const ang = Math.PI * t;
+        const bx = Math.cos(ang) * 1.25;
+        const by = 0.25 + Math.sin(ang) * 2.05;
+        const col = colors[i % colors.length];
+        const bMat = new THREE.MeshPhysicalMaterial({
+          color: col,
+          roughness: 0.18,
+          metalness: 0.08,
+          clearcoat: 0.85,
+        });
+        const r = 0.19 + (i % 3) * 0.035;
+        const b = new THREE.Mesh(new THREE.SphereGeometry(r, 14, 12), bMat);
+        b.position.set(bx, by, (i % 2 === 0 ? 1 : -1) * 0.08);
+        b.castShadow = true;
+        group.add(b);
+      }
+      break;
+    }
+
+    case 'party_lights': {
+      group.add(cyl(0.32, 0.36, 0.06, 16, darkMetal, 0, 0, 0));
+      group.add(cyl(0.035, 0.04, 1.9, 10, steel, 0, 0.06, 0));
+      group.add(box(0.86, 0.05, 0.05, darkMetal, 0, 1.96, 0));
+      const rig = new THREE.Group();
+      rig.position.set(0, 1.92, 0);
+      const ball = new THREE.Mesh(
+        new THREE.SphereGeometry(0.18, 16, 12),
+        new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.1, metalness: 0.96 }),
+      );
+      ball.position.y = 0.26;
+      rig.add(ball);
+      const spotCols = [0xec4899, 0x38bdf8, 0xfbbf24, 0x8b5cf6];
+      for (let i = 0; i < 4; i++) {
+        const sx = -0.36 + i * 0.24;
+        const m = new THREE.MeshStandardMaterial({
+          color: spotCols[i],
+          emissive: spotCols[i],
+          emissiveIntensity: 1.6,
+          roughness: 0.2,
+        });
+        emissives.push(m);
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 8), m);
+        bulb.position.set(sx, 0, 0.04);
+        rig.add(bulb);
+      }
+      const pLight = new THREE.PointLight(0xd946ef, 2.4, 11.0, 1.7);
+      pLight.position.set(0, 0.15, 0.2);
+      pLight.userData.baseIntensity = 2.8;
+      rig.add(pLight);
+      pointLights.push(pLight);
+      discoRig = rig;
+      group.add(rig);
+      break;
+    }
+
+    case 'dj_speaker': {
+      const cab = stdMat(primaryHex, 0.45, 0.35);
+      group.add(box(0.62, 1.44, 0.5, cab, 0, 0, 0));
+      const ringMat = new THREE.MeshStandardMaterial({
+        color: '#38bdf8',
+        emissive: '#38bdf8',
+        emissiveIntensity: 0.75,
+        roughness: 0.25,
+      });
+      emissives.push(ringMat);
+      for (const wy of [0.36, 0.86, 1.24]) {
+        const rad = wy > 1.1 ? 0.1 : 0.19;
+        const ring = cyl(rad, rad, 0.04, 20, ringMat, 0, wy, 0.245, false);
+        ring.rotation.x = Math.PI / 2;
+        ring.position.y = wy;
+        group.add(ring);
+        const cone = cyl(rad * 0.78, rad * 0.78, 0.05, 18, darkMetal, 0, wy, 0.252, false);
+        cone.rotation.x = Math.PI / 2;
+        cone.position.y = wy;
+        group.add(cone);
+      }
+      break;
+    }
+
+    case 'party_table': {
+      const cloth = stdMat(primaryHex, 0.86, 0.0);
+      const white = stdMat('#f8fafc', 0.55, 0.05);
+      group.add(box(1.86, 0.78, 0.86, cloth, 0, 0, 0));
+      group.add(box(1.9, 0.05, 0.9, white, 0, 0.78, 0));
+      // Tiered birthday cake
+      group.add(cyl(0.24, 0.24, 0.14, 18, stdMat('#fdf2f8', 0.5, 0), 0, 0.83, 0));
+      group.add(cyl(0.16, 0.16, 0.12, 18, stdMat('#fbcfe8', 0.5, 0), 0, 0.97, 0));
+      group.add(cyl(0.015, 0.015, 0.12, 8, stdMat('#fbbf24', 0.3, 0.2), 0, 1.09, 0));
+      const flame = makeLampGlow(0xffc940, 1.1, 2.5, 1.24, 0, 0);
+      const flameMesh = new THREE.Mesh(new THREE.SphereGeometry(0.028, 8, 8), flame);
+      flameMesh.position.set(0, 1.24, 0);
+      group.add(flameMesh);
+      // Cups & snack bowls
+      for (const cx of [-0.62, -0.44, 0.48, 0.68]) {
+        group.add(cyl(0.045, 0.036, 0.12, 10, stdMat(cx < 0 ? '#38bdf8' : '#fbbf24', 0.3, 0.1), cx, 0.83, 0.12));
+      }
+      group.add(cyl(0.15, 0.11, 0.07, 14, white, -0.54, 0.83, -0.18));
+      group.add(cyl(0.15, 0.11, 0.07, 14, white, 0.56, 0.83, -0.18));
+      break;
+    }
+
+    case 'party_banner': {
+      group.add(cyl(0.18, 0.2, 0.06, 12, darkMetal, -1.2, 0, 0));
+      group.add(cyl(0.18, 0.2, 0.06, 12, darkMetal, 1.2, 0, 0));
+      group.add(cyl(0.03, 0.03, 2.15, 8, steel, -1.2, 0.06, 0));
+      group.add(cyl(0.03, 0.03, 2.15, 8, steel, 1.2, 0.06, 0));
+      group.add(box(2.46, 0.04, 0.04, steel, 0, 2.15, 0));
+      const bColors = [primaryHex, '#ec4899', '#38bdf8', '#fbbf24', '#a855f7', '#34d399'];
+      for (let i = 0; i < 8; i++) {
+        const flag = new THREE.Mesh(
+          new THREE.ConeGeometry(0.14, 0.28, 3),
+          stdMat(bColors[i % bColors.length], 0.55, 0.08),
+        );
+        flag.rotation.x = Math.PI;
+        flag.position.set(-1.0 + i * 0.285, 1.98, 0);
+        group.add(flag);
+      }
+      group.add(box(2.26, 0.42, 0.03, stdMat(primaryHex, 0.35, 0.28), 0, 1.32, 0));
+      break;
+    }
+
+    // ---- Garden Flower Models ----
+    case 'flower_rose': {
+      const bush = stdMat('#2f6a3b', 0.86, 0.0);
+      const soil = stdMat('#4d3b2b', 0.94, 0.0);
+      const rose = stdMat(primaryHex, 0.62, 0.0);
+      group.add(box(1.42, 0.14, 1.05, soil, 0, 0, 0, false));
+      const tufts = [[-0.4, 0.28, -0.15, 0.34], [0, 0.34, 0.05, 0.4], [0.42, 0.26, -0.1, 0.33], [0.22, 0.26, 0.25, 0.28], [-0.25, 0.25, 0.25, 0.28]];
+      for (const [tx, ty, tz, r] of tufts) {
+        const f = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), bush);
+        f.position.set(tx, ty + 0.06, tz);
+        f.castShadow = true;
+        group.add(f);
+      }
+      const blooms = [[-0.45, 0.56, -0.1], [-0.2, 0.66, 0.2], [0.02, 0.72, -0.05], [0.28, 0.62, 0.2], [0.46, 0.54, -0.14], [-0.08, 0.55, 0.36], [0.16, 0.64, -0.25]];
+      for (const [bx, by, bz] of blooms) {
+        const bloom = new THREE.Mesh(new THREE.DodecahedronGeometry(0.085, 0), rose);
+        bloom.position.set(bx, by, bz);
+        group.add(bloom);
+      }
+      break;
+    }
+
+    case 'flower_sunflower': {
+      const soil = stdMat('#4d3b2b', 0.94, 0.0);
+      const stem = stdMat('#3c7a36', 0.85, 0.0);
+      const petal = stdMat(primaryHex, 0.6, 0.0);
+      const center = stdMat('#4a2c18', 0.92, 0.0);
+      group.add(box(1.56, 0.14, 1.0, soil, 0, 0, 0, false));
+      const pos = [[-0.5, -0.15, 1.15], [-0.18, 0.18, 1.32], [0.18, -0.12, 1.24], [0.5, 0.14, 1.08], [0, -0.25, 1.05]];
+      for (const [px, pz, h] of pos) {
+        group.add(cyl(0.028, 0.036, h, 8, stem, px, 0.1, pz));
+        const head = cyl(0.18, 0.18, 0.04, 12, petal, px, h + 0.05, pz + 0.04);
+        head.rotation.x = Math.PI / 2 - 0.2;
+        head.position.y = h + 0.08;
+        group.add(head);
+        const core = cyl(0.095, 0.095, 0.05, 10, center, px, h + 0.05, pz + 0.055);
+        core.rotation.x = Math.PI / 2 - 0.2;
+        core.position.y = h + 0.08;
+        group.add(core);
+      }
+      break;
+    }
+
+    case 'flower_lavender': {
+      const soil = stdMat('#4d3b2b', 0.94, 0.0);
+      const leaf = stdMat('#496e52', 0.88, 0.0);
+      const spike = stdMat(primaryHex, 0.72, 0.0);
+      group.add(box(1.72, 0.12, 0.82, soil, 0, 0, 0, false));
+      for (let i = -3; i <= 3; i++) {
+        for (const zOff of [-0.16, 0.16]) {
+          group.add(cyl(0.02, 0.04, 0.34, 6, leaf, i * 0.22, 0.08, zOff));
+          group.add(cyl(0.032, 0.025, 0.28, 8, spike, i * 0.22, 0.38, zOff));
+        }
+      }
+      break;
+    }
+
+    case 'flower_planter': {
+      const clay = stdMat('#b46b4b', 0.82, 0.02);
+      const foliage = stdMat('#2f6e3e', 0.86, 0.0);
+      const bloomMat = stdMat(primaryHex, 0.62, 0.0);
+      group.add(cyl(0.24, 0.18, 0.22, 14, clay, 0, 0, 0));
+      group.add(cyl(0.36, 0.22, 0.42, 16, clay, 0, 0.22, 0));
+      group.add(cyl(0.4, 0.36, 0.08, 16, clay, 0, 0.64, 0));
+      const dome = new THREE.Mesh(new THREE.SphereGeometry(0.34, 12, 10), foliage);
+      dome.position.set(0, 0.86, 0);
+      dome.castShadow = true;
+      group.add(dome);
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        const fl = new THREE.Mesh(new THREE.DodecahedronGeometry(0.085, 0), bloomMat);
+        fl.position.set(Math.cos(a) * 0.22, 0.96 + (i % 2) * 0.12, Math.sin(a) * 0.22);
+        group.add(fl);
+      }
+      const topFl = new THREE.Mesh(new THREE.DodecahedronGeometry(0.095, 0), bloomMat);
+      topFl.position.set(0, 1.18, 0);
+      group.add(topFl);
+      break;
+    }
+
+    case 'flower_tulip': {
+      const soil = stdMat('#4d3b2b', 0.94, 0.0);
+      const border = stdMat('#cfc7ba', 0.78, 0.02);
+      const stem = stdMat('#3c7c3e', 0.84, 0.0);
+      const tCols = [primaryHex, '#facc15', '#ec4899', '#ffffff'];
+      group.add(box(1.56, 0.14, 1.06, border, 0, 0, 0, false));
+      group.add(box(1.4, 0.16, 0.9, soil, 0, 0, 0, false));
+      for (let ix = -2; ix <= 2; ix++) {
+        for (const iz of [-0.22, 0.18]) {
+          const px = ix * 0.26 + (iz > 0 ? 0.06 : -0.06);
+          group.add(cyl(0.018, 0.024, 0.36, 6, stem, px, 0.12, iz));
+          const cup = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.065, 0.035, 0.13, 10),
+            stdMat(tCols[Math.abs(ix * 2 + (iz > 0 ? 1 : 0)) % tCols.length], 0.56, 0.0),
+          );
+          cup.position.set(px, 0.52, iz);
+          group.add(cup);
+        }
+      }
+      break;
+    }
+
     default: {
       group.add(box(1.0, 1.0, 1.0, primary, 0, 0, 0));
     }
   }
 
-  return { group, emissives, pointLights, waterMesh };
+  return {
+    group,
+    emissives,
+    pointLights,
+    waterMesh,
+    doorPivots: doorPivots.length > 0 ? doorPivots : undefined,
+    tvScreenMat,
+    interiorLight,
+    burnerMats: burnerMats.length > 0 ? burnerMats : undefined,
+    discoRig,
+    carRig,
+    carWheels: carWheels.length > 0 ? carWheels : undefined,
+  };
 }
 
 export interface AvatarRig {

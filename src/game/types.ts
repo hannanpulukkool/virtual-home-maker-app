@@ -28,8 +28,16 @@ export type ItemCategory =
   | 'bathroom'
   | 'lighting'
   | 'decor'
+  | 'prayer'
+  | 'party'
   | 'outdoor'
   | 'landscape';
+
+export interface InteractionPrompt {
+  label: string;
+  secondaryLabel?: string;
+  kind: 'wall' | 'item';
+}
 
 export interface FloorMaterialDef {
   id: string;
@@ -213,6 +221,13 @@ export interface EngineSnapshot {
   settings: GameSettings;
   pointerLocked: boolean;
   canUndo: boolean;
+  energy: number;
+  hunger: number;
+  foodCount: number;
+  playerActivity: 'none' | 'sitting_tv' | 'sitting_desk' | 'working' | 'driving' | 'swimming' | 'sleeping' | 'cooking';
+  workProgress: number;
+  activePrompt: InteractionPrompt | null;
+  activeTvOn: boolean;
   stats: {
     floors: number;
     walls: number;
